@@ -1,4 +1,4 @@
-"""同步包导入确认 —— 三节可分别取舍，会话保持三级树。
+"""同步包导入确认 —— 三节可分别取舍，会话按文件夹归组。
 
 ## 为什么分节开关 + 逐项勾选
 
@@ -6,11 +6,14 @@
 有人只想把这台机器的配置搬过来，有人只要那两天的工作记忆。
 所以三节各有开关，节内还能逐条挑 —— 勾谁写谁，不勾的连计划都不生成。
 
-## 为什么会话要分三级
+## 为什么会话按「文件夹」归组
 
 会话标题大量重复（"点击没有反应"、"第一条会话"），平铺一列几十条认不出谁是谁。
-用户是靠「我那天在哪个目录干活」回忆的：对话区看日期（时间戳目录名），
-工作区看空间名，与客户端左栏逐行对得上。三级都带三态勾选，一级就是批量开关。
+用户是靠「这条对话在哪个目录里」认的，而 WorkBuddy 左栏展示的也正是文件夹：
+空间名就是目录名，一次性对话则是 `2026-11-29-11-04-53` 这样的时间戳目录。
+所以这里一级就是文件夹（见 `spaces.group_folders`），不再套「对话 / 工作区」
+那两层 —— 那套读法是给卡片列表用的，两层在读包确认时反而多一次换算。
+一级带三态勾选，勾文件夹等于勾它下面全部，仍可逐条挑。
 
 记忆节沿用同一套分层（工作区 → 空间 → 文件，列名同为「标题 / 判定」）：
 两屏读法一致，用户不必在第四步重新学一遍这套树。
@@ -21,6 +24,12 @@
 但客户端退出时会用内存里的配置回写，不关会表现为「同步成功却不生效」。
 所以：勾了会话 → 硬性拦截；只导配置/记忆 → 不拦截。
 
+## 为什么映射表随勾选实时过滤
+
+映射行只对「真会写进来的会话」有意义。勾掉会话后若那张表还列着它的工作空间，
+用户既分不清哪条会生效，也容易顺手改掉一个根本不会用到的工作空间。
+过滤只改行的可见性（不重建表），手输的目标路径与焦点都不会丢。
+
 ## 为什么没有「仅演练」
 
 演练结果对普通用户是一张写着「将写入 N 条」的表，与导入后的报告没有区别，
@@ -30,7 +39,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -52,7 +61,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import accounts, guard, importer, memory_pack, spaces
-from . import restart_option, theme
+from . import icons, restart_option, theme
 from .config_dialog import ConfigActionTable
 from .cwd_remap_widget import CwdRemapWidget
 
@@ -213,6 +222,8 @@ class SyncPlanDialog(QDialog):
         }
         self._step_index = 0
         self._steps: list[tuple[str, str, QWidget]] = []
+        # 会话勾选去抖用；映射页只在有可见行时才出现在步骤条里
+        self._remap_timer: QTimer | None = None
 
         self.setWindowTitle("导入同步包")
         self.resize(960, 660)
@@ -371,7 +382,7 @@ class SyncPlanDialog(QDialog):
 
         tree = QTreeWidget()
         tree.setColumnCount(2)
-        tree.setHeaderLabels(["标题", "判定"])
+        tree.setHeaderLabels(["文件夹", "判定"])
         tree.setRootIsDecorated(True)
         tree.setUniformRowHeights(False)
         tree.setAlternatingRowColors(False)
@@ -383,54 +394,48 @@ class SyncPlanDialog(QDialog):
         # 不受遍历字典顺序影响（导入顺序会写进报告，得稳定）
         self._sess_items: dict[int, QTreeWidgetItem] = {}
 
-        grouped = spaces.group_sessions([_Leaf(a) for a in self._sessions])
-        bounds = [
-            (spaces.CHAT_LABEL, grouped.chat_groups),
-            (spaces.SPACE_ROOT_LABEL, grouped.spaces),
-        ]
-        for root_label, groups in bounds:
-            if not groups:
-                continue
-            total = sum(g.count for g in groups)
-            root = QTreeWidgetItem([f"{root_label}（{total}）", ""])
-            self._mark_group(root)
-            tree.addTopLevelItem(root)
-            for group in groups:
-                node = QTreeWidgetItem([f"{group.label}（{group.count}）", ""])
-                self._mark_group(node)
+        grouped = spaces.group_folders([_Leaf(a) for a in self._sessions])
+        folder_icon = icons.glyph_icon("workspace", theme.TEXT_SECONDARY)
+        for group in grouped.groups:
+            node = QTreeWidgetItem([f"{group.label}（{group.count}）", ""])
+            self._mark_group(node)
+            if group.key:
+                node.setIcon(0, folder_icon)
                 node.setToolTip(0, group.path or "（没有记录工作目录）")
-                root.addChild(node)
-                for item in group.items:
-                    act = getattr(item, "action", None)
-                    if act is None:
-                        continue
-                    leaf = QTreeWidgetItem([act.session.title, act.label])
-                    leaf.setToolTip(
-                        0,
-                        f"{act.session.title}\n{act.session.cid}\n"
-                        f"{act.session.cwd or '（没有记录工作目录）'}",
-                    )
-                    leaf.setFlags(
-                        Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable
-                    )
-                    # 默认只勾「真的会写」的：分叉/未知只能降级处理，
-                    # 内容重复会在侧栏里多出一份，都得人点头。
-                    leaf.setCheckState(
-                        0,
-                        Qt.CheckState.Checked
-                        if act.will_write
-                        else Qt.CheckState.Unchecked,
-                    )
-                    self._paint_action(leaf, act)
-                    node.addChild(leaf)
-                    self._sess_items[id(act)] = leaf
-                # 二级默认展开：勾选是这一屏的主要动作，
-                # 收起来只剩组名，用户还得再点一次才知道要导什么。
-                node.setExpanded(True)
-            root.setExpanded(True)
+            else:
+                # 「未归档」不是一个真实目录，给文件夹图标会让人以为点开有东西
+                node.setToolTip(0, "这些会话没有记录工作目录")
+            tree.addTopLevelItem(node)
+            for item in group.items:
+                act = getattr(item, "action", None)
+                if act is None:
+                    continue
+                leaf = QTreeWidgetItem([act.session.title, act.label])
+                leaf.setToolTip(
+                    0,
+                    f"{act.session.title}\n{act.session.cid}\n"
+                    f"{act.session.cwd or '（没有记录工作目录）'}",
+                )
+                leaf.setFlags(
+                    Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable
+                )
+                # 默认只勾「真的会写」的：分叉/未知只能降级处理，
+                # 内容重复会在侧栏里多出一份，都得人点头。
+                leaf.setCheckState(
+                    0,
+                    Qt.CheckState.Checked
+                    if act.will_write
+                    else Qt.CheckState.Unchecked,
+                )
+                self._paint_action(leaf, act)
+                node.addChild(leaf)
+                self._sess_items[id(act)] = leaf
+            # 一级默认展开：勾选是这一屏的主要动作，
+            # 收起来只剩文件夹名，用户还得再点一次才知道要导什么。
+            node.setExpanded(True)
 
         self._sync_groups(tree)
-        tree.itemChanged.connect(lambda _i, _c: self._refresh_summary())
+        tree.itemChanged.connect(self._on_session_checked)
         v.addWidget(tree, 1)
         self.session_tree = tree
 
@@ -560,6 +565,8 @@ class SyncPlanDialog(QDialog):
             self._page_session = self._build_sessions_page()
         if self._cwd_remaps and not hasattr(self, "_page_remap"):
             self.remap_widget = CwdRemapWidget(self._cwd_remaps)
+            # 初始就按默认勾选过滤一次：默认没勾的会话不该把它的工作空间留在表里
+            self.remap_widget.set_active(self._checked_session_cids())
             self._page_remap = self.remap_widget
         if self._config and not hasattr(self, "_page_config"):
             self.config_table = ConfigActionTable(self._config, checkable=True)
@@ -574,7 +581,9 @@ class SyncPlanDialog(QDialog):
         self._steps = []
         if self._on[SEC_SESSIONS] and self._sessions:
             self._steps.append(("sessions", "会话", self._page_session))
-            if getattr(self, "_page_remap", None) is not None:
+            # 只剩「没有可见映射行」时这一步整体不出现：一张空表配一句
+            # 「无需映射」比少一步更让人怀疑自己是不是漏了什么
+            if getattr(self, "_page_remap", None) is not None and self.remap_widget.active_count():
                 self._steps.append(("remap", "工作空间映射", self._page_remap))
         if self._on[SEC_CONFIG] and self._config:
             self._steps.append(("config", "配置", self._page_config))
@@ -643,6 +652,40 @@ class SyncPlanDialog(QDialog):
             if leaf is not None and leaf.checkState(0) == Qt.CheckState.Checked:
                 out.append(act)
         return out
+
+    def _checked_session_cids(self) -> set[str]:
+        """已勾选会话的 cid 集合 —— 映射行按它过滤。"""
+        out: set[str] = set()
+        for act in self._checked_session_actions():
+            cid = str(getattr(act.session, "cid", "") or "")
+            if cid:
+                out.add(cid)
+        return out
+
+    # ------------------------------------------------------------ 映射联动
+    def _on_session_checked(self, *_args) -> None:
+        """会话勾选变了：刷新摘要，并（去抖）重算映射页该展示哪些行。
+
+        去抖是必须的：「全选本页」会一次触发几十次 itemChanged，逐次重算
+        可见性会让大包明显卡顿。80ms 内只跑最后一次。
+        """
+        self._refresh_summary()
+        if not hasattr(self, "remap_widget"):
+            return
+        if self._remap_timer is None:
+            self._remap_timer = QTimer(self)
+            self._remap_timer.setSingleShot(True)
+            self._remap_timer.timeout.connect(self._apply_remap_filter)
+        self._remap_timer.start(80)
+
+    def _apply_remap_filter(self) -> None:
+        before = self.remap_widget.active_count()
+        self.remap_widget.set_active(self._checked_session_cids())
+        after = self.remap_widget.active_count()
+        if before != after:
+            # 步骤条上有没有这一步是随可见行数变的，变了就得重建
+            self._rebuild_steps()
+        self._refresh_summary()
 
     def _checked_memory_actions(self) -> list:
         out = []
@@ -769,7 +812,7 @@ class SyncPlanDialog(QDialog):
         elif kind == "memory":
             body = f"将写入 {self._memory_writes()} 个记忆文件"
         else:
-            body = f"{len(self._cwd_remaps)} 条工作空间映射"
+            body = f"{self.remap_widget.active_count()} 条工作空间映射（只列已勾选会话用到的）"
         return f"{head}　{body}"
 
     def _step_count(self, i: int) -> str:
@@ -782,7 +825,7 @@ class SyncPlanDialog(QDialog):
             return f"{sel} / {total} 项"
         if kind == "memory":
             return f"{self._memory_writes()} / {len(self._memory)} 文件"
-        return f"{len(self._cwd_remaps)} 条"
+        return f"{self.remap_widget.active_count()} 条"
 
     def _update_stepper(self) -> None:
         for i, btn in enumerate(self._step_buttons):
@@ -984,8 +1027,8 @@ class SyncPlanDialog(QDialog):
 
 
 _PANE_LEAD = {
-    "sessions": "按「对话 / 工作区 → 日期·空间 → 会话」三级展开；勾一级等于勾它下面全部，勾一半显示为半选。",
-    "remap": "源工作空间在本机不存在时才需要映射；不勾的条目会落到包里记录的路径。",
+    "sessions": "按文件夹（工作目录）分组，与 WorkBuddy 左栏一致；勾一个文件夹等于勾它下面全部，勾一半显示为半选。",
+    "remap": "只列已勾选会话用到的失效工作空间；不勾的条目会落到包里记录的路径。",
     "config": "逐项决定写不写；冲突项要先在右侧选处理方式，否则按「跳过（保持现状）」处理。",
     "memory": "按「工作区 → 空间 → 文件」三级展开；同一工作空间里可以只搬 MEMORY.md，不搬日期日志；目标路径可改。",
 }

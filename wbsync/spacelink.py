@@ -327,11 +327,14 @@ def plan_creations(
     db_path: str | os.PathLike[str],
     index: SpaceIndex | None,
     exists=None,
+    uids: set[str] | None = None,
 ) -> list[Creation]:
     """只读扫描：哪些 (账号, 目录) 值得补一个本机空间。不写任何东西。
 
     判定口径与 `localize()` 一致：`localize()` 能 remap 的就不会出现在这里；
     剩下的才按目录归并。`exists` 可注入，单测用来绕开真实磁盘。
+    `uids` 限定账号范围 —— 导入/复制只该补自己动过的那一个账号，
+    不能顺手给别的账号凭空添空间。
     """
     if index is None:
         return []
@@ -355,7 +358,7 @@ def plan_creations(
             if deleted_col and (d.get(deleted_col) or -1) >= 0:
                 continue  # 已删除的会话不占空间
             uid = str(d.get("user_id") or "")
-            if not uid:
+            if not uid or (uids is not None and uid not in uids):
                 continue
             cwd = rehome.normalize(str(d.get("cwd") or ""))
             if not cwd or is_auto_workspace(cwd) or not isdir(cwd):
@@ -415,14 +418,19 @@ def create_and_attach(
     db_path: str | os.PathLike[str],
     creations: list[Creation],
     base: str | os.PathLike[str] | None = None,
+    backup: bool = True,
 ) -> tuple[int, int, guard.Backup | None]:
-    """写库：补建空间行并把会话挂过去。返回 (空间数, 会话数, 备份)。"""
+    """写库：补建空间行并把会话挂过去。返回 (空间数, 会话数, 备份)。
+
+    `backup=False` 供导入 / 复制这类「刚给同一个库备份过」的流程使用，
+    避免同一份库连备两遍；此时由调用方保证已有本批备份。
+    """
     if not creations:
         return 0, 0, None
     db_path = Path(db_path)
     guard.assert_safe_to_write()
     device = _device_id(base)
-    backup = guard.create_backup([db_path], base=base, label="space-new")
+    bak = guard.create_backup([db_path], base=base, label="space-new") if backup else None
 
     created = attached = 0
     # ★ 原地事务写，**不走 DbEditSession 的整库替换**。
@@ -512,7 +520,32 @@ def create_and_attach(
 
     if not guard.verify_db_readable(db_path, "sessions"):
         raise RuntimeError("写后校验失败：会话库未通过可读性检查，请从备份恢复")
-    return created, attached, backup
+    return created, attached, bak
+
+
+def create_missing(
+    db_path: str | os.PathLike[str],
+    uids: set[str] | None = None,
+    base: str | os.PathLike[str] | None = None,
+    backup: bool = True,
+) -> tuple[int, int, guard.Backup | None]:
+    """扫候选 + 补建，一行调用。给导入 / 复制会话的收尾用。
+
+    ★ 必须在调用方那次写库**提交之后**调用：候选是按库里现状扫的，
+      写在同一个事务里的话，刚插进来的会话还没提交，扫不出来。
+    ★ 返回 (0, 0, None) 表示无候选 —— 正常情况，不是错误。
+    """
+    db_path = Path(db_path)
+    if not db_path.is_file():
+        return 0, 0, None
+    with dbcopy.readonly_db_copy(db_path) as conn:
+        index = load(conn)
+    if index is None:
+        return 0, 0, None
+    creations = plan_creations(db_path, index, uids=uids)
+    if not creations:
+        return 0, 0, None
+    return create_and_attach(db_path, creations, base=base, backup=backup)
 
 
 def selftest_line(base: str | os.PathLike[str] | None = None) -> str:

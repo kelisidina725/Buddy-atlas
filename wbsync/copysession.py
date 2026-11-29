@@ -197,6 +197,10 @@ class CopyReport:
     edge_registered: int = 0
     orphan_bodies: list[Path] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    # 复制收尾自动补建的空间（目标账号名下没有、但目录在本机存在的那些）。
+    # 只留计数：用户要看的是副本落在哪个分组，不是表里多了几行。
+    spaces_created: int = 0
+    spaces_attached: int = 0
 
     @property
     def ok(self) -> bool:
@@ -952,6 +956,20 @@ def execute_copy(
         report.failed.append(("edge-sync-mapping", "写后校验失败：库不可读或表丢失"))
 
     if report.copied:
+        # ---- 空间补建：给目标账号里缺对应目录空间的副本补一行
+        # 空间引用匹配不到时会被置 NULL，客户端按 cwd 兜底归到「工作区」分组，
+        # 那种分组没有「+新建任务」。目录在本机真实存在、目标账号名下又没有对应
+        # 空间时补一行，副本的可操作性和手动切过去的一模一样。
+        # ★ 必须在上面那次写库提交之后跑：候选按库里现状扫，事务内扫不到。
+        try:
+            made, hooked, _ = spacelink.create_missing(
+                db_path, uids={plan.target_uid}, base=base, backup=False
+            )
+            report.spaces_created += made
+            report.spaces_attached += hooked
+        except Exception as exc:  # noqa: BLE001 - 收尾增强，不拖垮复制
+            report.warnings.append(f"空间补建失败（副本已复制，不影响使用）：{exc}")
+
         report.warnings.append(
             "副本会在客户端重启后出现在目标账号的侧边栏；侧边栏快照由客户端自行重建，本工具不改它。"
         )

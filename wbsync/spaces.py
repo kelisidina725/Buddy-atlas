@@ -358,3 +358,94 @@ def group_sessions(items) -> GroupedSessions:
     spaces = _disambiguate(spaces, origins)
     spaces.sort(key=lambda g: (-g.count, g.label))
     return GroupedSessions(chats=tuple(chats), spaces=tuple(spaces), chat_groups=tuple(chat_groups))
+
+
+# ------------------------------------------------------ 按文件夹归组（同步包导入专用）
+
+LOOSE_LABEL = "未归档"
+
+
+@dataclass(frozen=True)
+class FolderTree:
+    """按文件夹归组的结果：一级就是文件夹，没有「对话 / 工作区」那一层。
+
+    `loose` 是「一条工作目录都没记录」的会话，单独收在末尾 —— 它们既不是
+    某个文件夹下的东西，也不该被并进第一个文件夹里。
+    """
+
+    folders: tuple[SessionGroup, ...]
+    loose: SessionGroup | None = None
+
+    @property
+    def groups(self) -> tuple[SessionGroup, ...]:
+        return self.folders + ((self.loose,) if self.loose is not None else ())
+
+    @property
+    def total(self) -> int:
+        return sum(g.count for g in self.groups)
+
+    @property
+    def folder_count(self) -> int:
+        return len(self.folders)
+
+
+def group_folders(items) -> FolderTree:
+    """按文件夹（工作目录）归组，供同步包导入的会话树使用。
+
+    ## 为什么不复用 `group_sessions`
+
+    那套「对话 / 工作区 → 日期·空间 → 会话」是客户端左栏的口径，被会话卡片、
+    对齐、切号、逐条选择四处共用；导入确认屏要的是**另一种读法**：客户端里
+    这些会话到底落在哪个文件夹。两套口径各自演进，改一个不会牵动另一个。
+
+    ## 时间戳目录单独成组
+
+    `2026-11-29-11-04-53` 这类自动目录在客户端左栏是「对话」下的一条，但它的
+    **目录名就是用户唯一的日期线索**：并进「未归档」等于把"我那天在聊什么"
+    抹掉。所以它照样算一个文件夹，组名即目录名，整体排在真实文件夹之后
+    并按目录名倒序（最近的在最上面）。
+
+    ## 排序
+
+    真实文件夹按条数从多到少、同条数按名字；时间戳目录按名字倒序；
+    「未归档」永远垫底。条数多的项目通常就是这轮最想搬的，放前面少找一次。
+    """
+    buckets: dict[str, list] = {}
+    labels: dict[str, str] = {}
+    origins: dict[str, str] = {}
+    stamps: set[str] = set()
+    loose: list = []
+
+    for item in items:
+        raw = _raw_of(item)
+        parts = _parts(raw)
+        if not parts:
+            loose.append(item)
+            continue
+        if is_temp_dir(raw):
+            # 键带前缀：同一个时间戳目录名可能出现在不同父目录下，
+            # 只按目录名当键会把两条互不相干的「对话」合成一组
+            key = "stamp:" + "/".join(parts).lower()
+            stamps.add(key)
+            labels.setdefault(key, parts[-1])
+            origins.setdefault(key, "/".join(parts))
+        else:
+            key = space_key(raw)
+            labels.setdefault(key, _tail(raw, 1) or key)
+            origins.setdefault(key, "/".join(_strip_stamp(parts)))
+        buckets.setdefault(key, []).append(item)
+
+    groups = [
+        SessionGroup(key=k, label=labels.get(k, k), items=tuple(v), path=origins.get(k, ""))
+        for k, v in buckets.items()
+    ]
+    groups = _disambiguate(groups, origins)
+
+    real = sorted(
+        (g for g in groups if g.key not in stamps), key=lambda g: (-g.count, g.label)
+    )
+    stamp = sorted((g for g in groups if g.key in stamps), key=lambda g: g.label, reverse=True)
+    loose_group = (
+        SessionGroup(key="", label=LOOSE_LABEL, items=tuple(loose), path="") if loose else None
+    )
+    return FolderTree(folders=tuple(real + stamp), loose=loose_group)

@@ -198,6 +198,10 @@ class ImportReport:
     # 分叉取舍覆盖掉的正文单独留一份，供「回滚本次」使用（None = 本次没覆盖任何文件）
     merge_backup: guard.Backup | None = None
     dry_run: bool = False
+    # 导入收尾自动补建的本机空间（目录在本机存在、账号名下却没有对应空间的那批）。
+    # 只留计数，不写进 summary：用户关心的是会话有没有落对地方，不是表里多了几行。
+    spaces_created: int = 0
+    spaces_attached: int = 0
 
     def fail(self, cid: str, title: str, msg: str) -> None:
         self.failed.append((cid, msg))
@@ -245,6 +249,9 @@ class CwdRemapPlan:
     # 同名工程的候选（可能为空）。weak 档不进 suggested_target 的自动采用，
     # 但列出来让用户一键改过去，比让他手输整条路径强。
     candidates: list[str] = field(default_factory=list)
+    # 这条映射覆盖哪些会话。导入确认屏用它做「只展示已勾选会话的映射」——
+    # 勾掉某条会话后，若该 cwd 下别的会话也没勾，这一行就不该再出现。
+    session_cids: tuple[str, ...] = ()
 
     @property
     def exists(self) -> bool:
@@ -317,12 +324,16 @@ def plan_cwd_remaps(
     )
 
     counts: dict[str, int] = {}
+    cids: dict[str, list[str]] = {}
     for s in sources:
         raw = (s.cwd or "").strip()
         if not raw:
             continue
         key = rehome.normalize(raw)
         counts[key] = counts.get(key, 0) + 1
+        cid = str(getattr(s, "cid", "") or "")
+        if cid:
+            cids.setdefault(key, []).append(cid)
 
     out: list[CwdRemapPlan] = []
     # 本机候选目录只算一次：每条映射都重新开库 + stat 一遍是不可接受的开销
@@ -339,6 +350,7 @@ def plan_cwd_remaps(
                 from_memory=(origin == "memory"),
                 origin=origin,
                 candidates=list(hits),
+                session_cids=tuple(cids.get(key, ())),
             )
         )
     out.sort(key=lambda x: (-x.session_count, x.source_cwd))
@@ -1243,6 +1255,22 @@ def execute_import(
         report.failed.append(("workbuddy.db", "写后校验失败：库不可读或 sessions 表丢失"))
     if not guard.verify_db_readable(edge_path, "edge_sync_mapping"):
         report.failed.append(("edge-sync-mapping", "写后校验失败：库不可读或表丢失"))
+
+    # ---------------- 阶段三·补：给导入的目录补建本机空间
+    # 空间引用在本机名册里匹配不到时会被置 NULL，客户端只能按 cwd 兜底，归到
+    # 「工作区」分组 —— 那种分组没有「+新建任务」。目录在本机真实存在、账号名下
+    # 又没有对应空间时补一行，导入结果才和手动搬过来的一样可用。
+    # ★ 必须在 `_write_sessions_db` 提交之后跑：候选按库里现状扫，事务内扫不到。
+    # ★ 失败不阻断导入：会话已经写进去了，少一个空间行不该让整批报失败。
+    if local_uid and report.applied:
+        try:
+            made, hooked, _ = spacelink.create_missing(
+                db_path, uids={local_uid}, base=base, backup=False
+            )
+            report.spaces_created += made
+            report.spaces_attached += hooked
+        except Exception as e:  # noqa: BLE001 - 补建属收尾增强，不拖垮导入
+            report.warnings.append(f"空间补建失败（会话已导入，不影响使用）：{e}")
 
     # ---------------- 阶段四：记账
     # 导入的会话进不了客户端侧边栏快照（那是客户端自己写的文件），
