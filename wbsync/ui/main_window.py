@@ -80,6 +80,7 @@ from .. import purge as purge_mod
 from .. import restore as restore_mod
 from .. import switch as switch_mod
 from .. import cwd_map, uistate
+from .. import applog
 from .accounts_page import AccountsPage
 from .auth_watch import AuthWatcher
 from .backup_page import BackupPage
@@ -859,6 +860,7 @@ class MainWindow(QMainWindow):
         self.overview_page.goto_workspace.connect(lambda: self._go(NAV_WORKSPACE))
         self.overview_page.import_package.connect(self._import_package)
         self.overview_page.export_package.connect(self._export_package)
+        self.overview_page.export_logs.connect(self._export_logs)
         return self.overview_page
 
     def _build_accounts_page(self) -> QWidget:
@@ -2175,7 +2177,7 @@ class MainWindow(QMainWindow):
         total_size = sum(r.jsonl_size or 0 for r in rows)
         with_body = sum(1 for r in rows if r.has_body)
         shown = len(rows)
-        tail_note = "按对话 / 工作区分组，点组名可折叠"
+        tail_note = "按文件夹分组，点组名可折叠"
         # 侧栏可以切到别的账号看数据，但盘点只做当前登录账号。
         # 那个账号没有数据时要说明原因，否则「共 0 条」看起来像盘点坏了。
         if not scoped:
@@ -2326,10 +2328,9 @@ class MainWindow(QMainWindow):
     def _on_group_toggled(self, node: str, collapsed: bool) -> None:
         """分组折叠变化：只落盘偏好，显隐由列表自己处理完了。
 
-        `node` 是三级树的节点键（`对话` / `对话|2026-11-02-14-14-08` /
-        `工作区|h:/project/demo`）。一级默认展开、二级默认收起，
-        所以两级各存一份名单：收起名单管"一级被收起来了"，展开名单管
-        "二级被点开过"。
+        `node` 是一级标题的节点键（`对话` / `工作区|h:/project/demo`，文件夹
+        沿用旧键格式）。文件夹默认展开，所以收起名单是主要依据；展开名单只为
+        兼容 v1.16 及以前「空间默认收起」时期存下的偏好。
         """
         if collapsed:
             self._collapsed_groups.add(node)
@@ -3074,6 +3075,7 @@ class MainWindow(QMainWindow):
         self.overlay.stop()
         p = Path(path)
         size = p.stat().st_size / 1048576 if p.is_file() else 0
+        applog.info(f"导出同步包 {p.name}：{size:.2f} MB")
         QMessageBox.information(
             self,
             "导出完成",
@@ -3081,6 +3083,56 @@ class MainWindow(QMainWindow):
             "把它拷到另一台电脑，用「导入同步包」读入即可一次完成会话、配置与记忆"
             "（记忆按更新时间保留最新）。",
         )
+
+    def _export_logs(self) -> None:
+        """导出最近 7 天运行日志（入口在概览页页脚）。
+
+        打包而不是直接给 txt：一次导出要带上 7 个文件和环境说明，
+        用户在微信/邮件里发一个 zip 比发一堆文件省事，也不会漏附件。
+        """
+        stem = f"Buddy-atlas-日志-{datetime.now():%Y-%m-%d}.zip"
+        start = Path.home() / "Desktop"
+        if not start.is_dir():
+            start = Path.home()
+        path, _ = QFileDialog.getSaveFileName(
+            self, "导出最近 7 天日志", str(start / stem), "Zip 压缩包 (*.zip)"
+        )
+        if not path:
+            return
+
+        try:
+            res = applog.export(path)
+        except OSError as exc:
+            QMessageBox.warning(
+                self,
+                "导出失败",
+                f"写不进这个位置：\n{exc}\n\n换一个目录（比如桌面）再试一次。",
+            )
+            return
+
+        applog.info(
+            f"导出日志 {res.path.name}：{len(res.files)} 个文件 / {res.lines} 行 / {res.bytes} 字节"
+        )
+        if res.files:
+            detail = f"{len(res.files)} 天记录，共 {res.lines} 行，{fmt_size(res.bytes)}"
+        else:
+            detail = (
+                "最近 7 天还没有日志（日志从这次启动开始写）。\n"
+                "包里只带了环境说明，重启一次工具再导出就有内容了。"
+            )
+        box = QMessageBox(self)
+        box.setWindowTitle("导出完成" if res.files else "已生成日志包")
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setText(f"已导出到：\n{res.path}")
+        box.setInformativeText(detail)
+        open_btn = box.addButton("打开所在文件夹", QMessageBox.ButtonRole.ActionRole)
+        box.addButton("知道了", QMessageBox.ButtonRole.AcceptRole)
+        box.exec()
+        if box.clickedButton() is open_btn:
+            from PySide6.QtCore import QUrl
+            from PySide6.QtGui import QDesktopServices
+
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(res.path.parent)))
 
     def _import_package(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -3608,6 +3660,11 @@ class MainWindow(QMainWindow):
     def _on_import_done(self, rep) -> None:
         self._set_busy(False)
         self.overlay.stop()
+        # 一行写清「导入了什么、失败几条」：用户事后报「导入后会话少了」，
+        # 这条记录能直接对上当时的口径，不用靠回忆
+        applog.info(
+            f"导入完成 dry_run={rep.dry_run} {rep.summary().replace(chr(10), ' / ')}"
+        )
 
         # 导入成功的映射记进本地记忆：下次再同步同一源机直接带出
         if not rep.dry_run and getattr(self, "_import_cwd_remaps", None):

@@ -29,7 +29,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import paths, winproc
+from . import applog, paths, winproc
 
 # 备份目录：放在数据目录内，随用户数据一起，不散落到系统临时目录
 BACKUP_DIR_NAME = "wbsync-backup"
@@ -164,6 +164,10 @@ def create_backup(
                 bak.files.append((dside, side))
             except OSError:
                 continue
+    # 备份是这条链路上唯一可回退的地方：哪份、几个文件、多大，都要在日志里
+    # 留痕 —— 用户报「备份里少了个库」时，这条记录就是第一手证据。
+    # 带上 base：单测注入临时目录时日志跟着走，不去污染用户真实日志。
+    applog.write("INFO", f"备份 {root.name}：{len(bak.files)} 个文件 {bak.size_bytes()} 字节", base)
     return bak
 
 
@@ -204,6 +208,16 @@ _LABEL_TEXT = {
     "rehome": "路径修复备份",
     # 配置同步走自己的出口，标签名由 config_sync 里传入，这里补一条人话映射
     "config-sync": "配置备份",
+    # 以下几条原先直接以英文标签上屏（space-fix / auth / copy …）：
+    # 备份页的类型列是给人看的，标签名就该说人话
+    "space-fix": "空间修复备份",
+    "space-new": "新空间导入备份",
+    "auth": "授权文件备份",
+    "copy": "会话复制备份",
+    "align": "对齐备份",
+    "memory": "记忆合并备份",
+    "memory-pack": "记忆打包备份",
+    "dedupe": "清理重复备份",
 }
 
 

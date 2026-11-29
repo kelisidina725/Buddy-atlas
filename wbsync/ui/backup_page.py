@@ -58,8 +58,13 @@ from .theme import (
 # 第一列专门放勾选框（表头也在这列画全选框），列名留空。
 # ★ 不再把勾选框塞进「备份」那一格：表头的全选框要画在列名左边，
 #   两个控件挤在同一格只能靠缩进空格凑，字号一变就错位。
-_COLUMNS = ["", "备份", "时间", "类型", "大小", "操作"]
-C_CHECK, C_NAME, C_WHEN, C_KIND, C_SIZE, C_OP = range(6)
+#
+# ★ 2026-11-29 去掉「备份」列：备份目录名就是 `2026-11-19-15-40-copy`
+#   （时间戳 + 类型），与「时间」「类型」两列逐字重复。它占着 Stretch 位置，
+#   窗口不宽时被压成 `2…s…`，不可读还挤走别的列。完整目录名进「时间」格的
+#   tooltip，找文件靠「打开」直达。
+_COLUMNS = ["", "时间", "类型", "大小", "操作"]
+C_CHECK, C_WHEN, C_KIND, C_SIZE, C_OP = range(5)
 
 # 勾选列宽：14px 方框 + 两侧留白
 _CHECK_COL_W = 40
@@ -253,14 +258,15 @@ class BackupPage(HeadedPage):
         hh.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         hh.setFixedHeight(44)
         hh.setSectionResizeMode(C_CHECK, QHeaderView.ResizeMode.Fixed)
-        hh.setSectionResizeMode(C_NAME, QHeaderView.ResizeMode.Stretch)
-        for c in (C_WHEN, C_KIND, C_SIZE, C_OP):
+        # 时间列吃掉剩余宽度：内容是 `今天 08:31` 这种定长短句，宽出去只是
+        # 多留白，但它是这一屏唯一的"主列"，眼睛从左往右扫不会落空
+        hh.setSectionResizeMode(C_WHEN, QHeaderView.ResizeMode.Stretch)
+        for c in (C_KIND, C_SIZE, C_OP):
             hh.setSectionResizeMode(c, QHeaderView.ResizeMode.Fixed)
         self.table.setColumnWidth(C_CHECK, _CHECK_COL_W)
-        self.table.setColumnWidth(C_WHEN, 150)
-        self.table.setColumnWidth(C_KIND, 140)
-        self.table.setColumnWidth(C_SIZE, 110)
-        self.table.setColumnWidth(C_OP, 100)
+        self.table.setColumnWidth(C_KIND, 110)
+        self.table.setColumnWidth(C_SIZE, 90)
+        self.table.setColumnWidth(C_OP, 80)
         self._head.toggled.connect(self._select_all_clicked)
         self.table.itemChanged.connect(self._on_item_changed)
         v.addWidget(self.table, 1)
@@ -301,13 +307,11 @@ class BackupPage(HeadedPage):
                 check.setToolTip("勾选后可清理；表头的方框是全选")
                 self.table.setItem(i, C_CHECK, check)
 
-                cell = QTableWidgetItem(e.path.name)
-                cell.setToolTip(f"{e.path}\n{e.file_count} 个文件")
-                self.table.setItem(i, C_NAME, cell)
-
                 when = QTableWidgetItem(_fmt_when(e.created_at))
                 when.setForeground(QColor(TEXT_SECONDARY))
-                when.setToolTip(e.when_text)
+                # 目录名（`20261031-002501-batch` 这种）只在这里备查：它是这份备份
+                # 在磁盘上的名字，去资源管理器里认领时用得上
+                when.setToolTip(f"{e.path.name}\n{e.when_text}\n{e.file_count} 个文件")
                 self.table.setItem(i, C_WHEN, when)
 
                 kind = QTableWidgetItem(e.kind_text)

@@ -7,10 +7,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QThread, Qt, Signal
-from PySide6.QtGui import QColor
+from PySide6.QtCore import QEvent, QRect, QThread, Qt, Signal
+from PySide6.QtGui import QColor, QPainter, QPalette
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -21,6 +22,9 @@ from PySide6.QtWidgets import (
     QLabel,
     QMessageBox,
     QPushButton,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -48,6 +52,120 @@ def _fmt_size(n: int) -> str:
     if n >= 1024:
         return f"{n / 1024:.0f} KB"
     return f"{n} B"
+
+
+class _NameCellDelegate(QStyledItemDelegate):
+    """名称格：勾选框 + 名称 + 类型小标签。
+
+    ## 为什么类型不再独占一列
+
+    表格本身已按「人格配置 / 设置项 / 本机设置 / 技能目录」分了组带，再单开
+    一列写「设置项」「设置项」「设置项」是把同一句话说 N 遍；可它又不能完全
+    消失 —— 分组带里混着「文件」与「设置项」。折中做法是让它缩成名称右端的
+    小标签，整列宽度还给名称：技能名动辄三十多个字符，那才是区分两项的唯一
+    依据。
+
+    ## 为什么自绘，而不是 setCellWidget
+
+    勾选状态全走 `QTableWidgetItem`（`selected_items` / `_set_all` / 导出
+    统计都按 item 取）。换成控件等于把这套逻辑整体重写，风险远大于收益。
+    这里只接管「怎么画」与「点在勾选框上的那一下」。
+    """
+
+    TAG_HEIGHT = 18
+    TAG_PAD = 6
+
+    def paint(self, painter, option, index) -> None:  # noqa: N802 - Qt 命名
+        # 分组带（「人格配置 · 4 项」这类）跨列铺在同一格上，没有名称也没有
+        # 类型标签；交给基类才保得住它原本的左内边距与右侧省略
+        if not (index.flags() & Qt.ItemFlag.ItemIsSelectable):
+            super().paint(painter, option, index)
+            return
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        text = opt.text
+        # 基类只负责底色、选中态与勾选框；文字与标签由下面自己排
+        opt.text = ""
+        widget = opt.widget
+        style = widget.style() if widget is not None else QApplication.style()
+        style.drawControl(QStyle.ControlElement.CE_ItemViewItem, opt, painter, widget)
+
+        kind = index.data(Qt.ItemDataRole.UserRole) or ""
+        fm = painter.fontMetrics()
+        area = option.rect.adjusted(0, 0, -6, 0)
+
+        start = area.left() + 4
+        if index.data(Qt.ItemDataRole.CheckStateRole) is not None:
+            box = style.subElementRect(
+                QStyle.SubElement.SE_ItemViewItemCheckIndicator, opt, widget
+            )
+            start = box.right() + 6
+
+        # 标签紧跟名称，而不是贴右边缘：贴右会在宽窗口里离名字很远，
+        # 又变回"单独一列"的样子，层级上就不像同一个东西的属性了
+        tag_w = (fm.horizontalAdvance(str(kind)) + self.TAG_PAD * 2) if kind else 0
+        room = area.right() - start - (tag_w + 8 if kind else 0)
+        label = fm.elidedText(str(text), Qt.TextElideMode.ElideMiddle, max(room, 8))
+        text_w = fm.horizontalAdvance(label)
+
+        painter.save()
+        # 列宽被压缩时文字可能比格子宽：clip 保证不越界画到隔壁列
+        painter.setClipRect(option.rect)
+        text_rect = QRect(start, area.top(), max(room, 8), area.height())
+        selected = bool(opt.state & QStyle.StateFlag.State_Selected)
+        painter.setPen(
+            opt.palette.color(
+                QPalette.ColorRole.HighlightedText if selected else QPalette.ColorRole.Text
+            )
+        )
+        painter.drawText(
+            text_rect,
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            label,
+        )
+        if kind:
+            tag_rect = QRect(
+                start + text_w + 8,
+                area.center().y() - self.TAG_HEIGHT // 2 + 1,
+                tag_w,
+                self.TAG_HEIGHT,
+            )
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(BG_FIELD))
+            painter.drawRoundedRect(tag_rect, 4, 4)
+            painter.setPen(QColor(TEXT_TERTIARY))
+            painter.drawText(tag_rect, Qt.AlignmentFlag.AlignCenter, str(kind))
+        painter.restore()
+
+    def editorEvent(self, event, model, option, index) -> bool:  # noqa: N802
+        """只接管「点在勾选框上」的那一下，其它点击照旧交给基类。"""
+        if event.type() in (QEvent.Type.MouseButtonRelease, QEvent.Type.MouseButtonDblClick):
+            opt = QStyleOptionViewItem(option)
+            self.initStyleOption(opt, index)
+            widget = opt.widget
+            style = widget.style() if widget is not None else QApplication.style()
+            box = style.subElementRect(
+                QStyle.SubElement.SE_ItemViewItemCheckIndicator, opt, widget
+            )
+            pos = event.position().toPoint()
+            if box.contains(pos) and event.button() == Qt.MouseButton.LeftButton:
+                state = index.data(Qt.ItemDataRole.CheckStateRole)
+                if state is not None:
+                    # ★ 这里拿到的是 **int**，不是 CheckState 枚举：`state ==
+                    #   Qt.CheckState.Checked` 恒为 False，写了也等于没写。
+                    #   反过来 int(Qt.CheckState.Checked) 又会抛 TypeError
+                    #   （被 Qt 吞成「override 报错」，表现为点了没反应）。
+                    #   两边都取 value 比较，才是唯一稳的写法。
+                    cur = getattr(state, "value", state)
+                    new = (
+                        Qt.CheckState.Unchecked
+                        if cur == Qt.CheckState.Checked.value
+                        else Qt.CheckState.Checked
+                    )
+                    model.setData(index, new, Qt.ItemDataRole.CheckStateRole)
+                return True
+        return super().editorEvent(event, model, option, index)
 
 
 class FuncWorker(QThread):
@@ -278,9 +396,10 @@ class ConfigPage(HeadedPage):
     sync_import_requested = Signal()
     sync_export_requested = Signal()
 
-    # 设计稿的四列。指纹不进表：它对用户没有意义，降级进「大小」的 tooltip
-    _COLUMNS = ["名称", "类型", "大小", "说明"]
-    C_NAME, C_KIND, C_SIZE, C_NOTE = range(4)
+    # 指纹不进表：它对用户没有意义，降级进「大小」的 tooltip。
+    # 类型也不独占一列（见 _NameCellDelegate）：名称格右端的小标签更省宽。
+    _COLUMNS = ["名称", "大小", "说明"]
+    C_NAME, C_SIZE, C_NOTE = range(3)
 
     def __init__(self, parent=None, show_transfer: bool = True) -> None:
         super().__init__(parent)
@@ -344,15 +463,18 @@ class ConfigPage(HeadedPage):
         hh = self.table.horizontalHeader()
         hh.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         hh.setFixedHeight(44)
-        # 「名称」吃掉剩余宽度：否则它被拉得很宽、右边留一大片空白
+        # 「名称」吃掉剩余宽度：它是唯一能区分两个设置项的列。
+        # ★ 固定列之和必须给名称留出余地：旧版是 100（类型）+172（大小）+320（说明）
+        #   = 592px，窗口不宽时名称被压到 60px 上下，表格里只剩一排勾选框 ——
+        #   区分项的那一列恰恰看不见（2026-11-29 截图复核）。
         hh.setSectionResizeMode(self.C_NAME, QHeaderView.ResizeMode.Stretch)
-        for c in (self.C_KIND, self.C_SIZE):
-            hh.setSectionResizeMode(c, QHeaderView.ResizeMode.Fixed)
-        self.table.setColumnWidth(self.C_KIND, 100)
-        self.table.setColumnWidth(self.C_SIZE, 172)
-        # 「说明」给固定宽度：它是注释性文字，不该和工作列抢空间
+        hh.setSectionResizeMode(self.C_SIZE, QHeaderView.ResizeMode.Fixed)
+        self.table.setColumnWidth(self.C_SIZE, 84)
+        # 「说明」只放一行短提示（含凭据 / 仅本机生效），150px 够用；
+        # 长解释留在 tooltip 里，不占列宽
         hh.setSectionResizeMode(self.C_NOTE, QHeaderView.ResizeMode.Fixed)
-        self.table.setColumnWidth(self.C_NOTE, 320)
+        self.table.setColumnWidth(self.C_NOTE, 150)
+        self.table.setItemDelegateForColumn(self.C_NAME, _NameCellDelegate(self.table))
         self.table.itemChanged.connect(self._on_item_changed)
         layout.addWidget(self.table, 1)
 
@@ -443,18 +565,20 @@ class ConfigPage(HeadedPage):
             if (item.default_checked and not item.sensitive)
             else Qt.CheckState.Unchecked
         )
+        # 类型走 UserRole，由 _NameCellDelegate 画成名称右端的小标签
+        name_item.setData(
+            Qt.ItemDataRole.UserRole, _KIND_LABEL.get(item.kind, item.kind)
+        )
         self.table.setItem(row, self.C_NAME, name_item)
 
-        kind = QTableWidgetItem(_KIND_LABEL.get(item.kind, item.kind))
-        kind.setForeground(QColor(TEXT_SECONDARY))
-        self.table.setItem(row, self.C_KIND, kind)
-
-        size = _fmt_size(item.size)
-        if item.kind == KIND_TREE:
-            size += f"（{item.file_count} 文件）"
-        size_item = QTableWidgetItem(size)
+        # 文件数不进单元格：`1.3 MB（101 文件）` 会把「大小」列撑到 170px 以上，
+        # 挤掉的正是名称列。悬停一样能看到。
+        size_item = QTableWidgetItem(_fmt_size(item.size))
         size_item.setForeground(QColor(TEXT_SECONDARY))
-        size_item.setToolTip(f"指纹 {item.short_hash}")
+        tip = f"指纹 {item.short_hash}"
+        if item.kind == KIND_TREE:
+            tip = f"{item.file_count} 个文件\n{tip}"
+        size_item.setToolTip(tip)
         self.table.setItem(row, self.C_SIZE, size_item)
 
         # 说明列要分清两件事：
@@ -465,22 +589,21 @@ class ConfigPage(HeadedPage):
         # 两类标记合成一句短的：表格里放不下两句长话，长说明留给 tooltip
         notes: list[str] = []
         if item.sensitive and not item.default_checked:
-            notes = ["含凭据 · 只在当前电脑生效"]
+            notes = ["含凭据 · 仅本机"]
         elif item.sensitive:
             notes = ["含凭据，谨慎同步"]
         elif not item.default_checked:
-            notes = ["只在当前电脑生效"]
+            notes = ["仅本机生效"]
         # 项自身的说明（「为什么不同步授权凭据」这类）不铺进表格：
-        # 它动辄三四十字，放进 320px 就会折行、把行高顶成一高一低。悬停可看全文。
+        # 它动辄三四十字，放进 150px 只会折行、把行高顶成一高一低。悬停可看全文。
         note_item = QTableWidgetItem("；".join(notes))
-        note_item.setToolTip(item.note or "；".join(notes))
+        note_item.setToolTip("\n".join(t for t in (item.note, "；".join(notes)) if t))
         if item.sensitive:
             note_item.setForeground(QColor("#B4232A"))
         elif not item.default_checked:
             note_item.setForeground(QColor("#B45309"))
         else:
             note_item.setForeground(QColor(TEXT_TERTIARY))
-        note_item.setToolTip(item.note or "；".join(notes))
         self.table.setItem(row, self.C_NOTE, note_item)
 
     def _on_item_changed(self, item: QTableWidgetItem) -> None:

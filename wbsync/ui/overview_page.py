@@ -30,7 +30,7 @@ from PySide6.QtWidgets import (
 
 from . import icons
 from .page_base import HeadedPage
-from .session_cards import fmt_size
+from .session_cards import ElidedLabel, fmt_size
 from .theme import (
     CONTENT_PADDING,
     PRIMARY,
@@ -169,6 +169,7 @@ class OverviewPage(HeadedPage):
     goto_workspace = Signal()
     import_package = Signal()
     export_package = Signal()
+    export_logs = Signal()
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -330,11 +331,34 @@ class OverviewPage(HeadedPage):
         bottom.addWidget(quick, 1)
         v.addLayout(bottom, 1)
 
-        self.lbl_foot = QLabel()
+        # ---- 页脚：左边一句诊断摘要，右边是「出问题时」才用的日志导出
+        #
+        # ★ 日志导出刻意不放进上面的「快捷操作」卡片：那四条是日常主线
+        #   （找回会话、核对配置、管理备份、看工作空间），插一条排查动作会把
+        #   新手最常用的入口往下挤一行；而默认 660px 高度下，底部卡片已经
+        #   只剩放三行的高度。页脚这一行本来就存在、右边原先是空的，
+        #   放一个次级链接不新增高度，也不会被误当成常用功能。
+        foot = QHBoxLayout()
+        foot.setContentsMargins(0, 0, 0, 0)
+        foot.setSpacing(10)
+        # ElidedLabel：这一行是「侧边栏快照 · 配置基线 · 已盘点」三段拼接，
+        # 窗口一窄就超宽。普通 QLabel 会硬切掉最后半句，加省略号才看得出「还有」。
+        self.lbl_foot = ElidedLabel()
         self.lbl_foot.setObjectName("HintLabel")
-        self.lbl_foot.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        self.lbl_foot.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        v.addWidget(self.lbl_foot)
+        foot.addWidget(self.lbl_foot, 1)
+
+        self.btn_export_logs = QPushButton("导出最近 7 天日志")
+        self.btn_export_logs.setObjectName("LinkButton")
+        self.btn_export_logs.setCursor(Qt.CursorShape.PointingHandCursor)
+        # 说清这按钮是干嘛的：工具里没有任何地方会去读日志，
+        # 不说明的话，用户会以为它是给客户端用的功能
+        self.btn_export_logs.setToolTip(
+            "把本工具最近 7 天的运行记录打包成 zip，用于反馈问题。\n"
+            "只含操作与报错，不含授权凭据、代理口令等敏感内容。"
+        )
+        self.btn_export_logs.clicked.connect(self.export_logs.emit)
+        foot.addWidget(self.btn_export_logs, 0, Qt.AlignmentFlag.AlignVCenter)
+        v.addLayout(foot)
 
     # ---------------------------------------------------------- 灌数据
     def refresh(

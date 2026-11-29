@@ -166,6 +166,12 @@ class WorkspacePage(HeadedPage):
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setShowGrid(False)
+        # ★ 路径必须单行 + 中间省略：这些源路径共享长前缀（`c:/Users/…/WorkBuddy/`）。
+        #   折行时前两行全是前缀、末段被行高切在下面看不见；右侧省略时前几行
+        #   又长得一模一样 —— 两种都会让用户以为「映射重复了」。
+        #   中间省略能同时保住盘符与末段，一行就能分辨。
+        self.table.setWordWrap(False)
+        self.table.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self.table.verticalHeader().setVisible(False)
         self.table.verticalHeader().setDefaultSectionSize(44)
         hh = self.table.horizontalHeader()
@@ -324,10 +330,9 @@ class WorkspacePage(HeadedPage):
     def _mapping_row(self, row: int, src: str, entry: dict) -> None:
         self.table.setRowHeight(row, 44)
         old = QTableWidgetItem(src)
-        old.setToolTip(
-            f"{src}\n记为：{entry.get('target', '')}\n"
-            "删掉后这条路径会重新按经验推测落点，已修好的会话不受影响。"
-        )
+        # 提示只说这一行是什么：A 路径映射为 B 路径。删除后果由「删除」按钮
+        # 自己的提示与确认框交代，铺在这里只会让人读两遍。
+        old.setToolTip(f"{src} 映射为 {entry.get('target', '')}")
         old.setForeground(QColor(TEXT_SECONDARY))
         self.table.setItem(row, C_OLD, old)
         target = QTableWidgetItem(entry.get("target", ""))

@@ -13,6 +13,7 @@ import traceback
 from pathlib import Path
 
 from wbsync import __version__
+from wbsync import applog
 
 
 def _log_dir() -> Path:
@@ -38,6 +39,9 @@ def _install_crash_log() -> None:
             return
         detail = "".join(traceback.format_exception(exc_type, exc, tb))
         path = _write_log("wbsync-crash.log", detail)
+        # 同时进当天运行日志：崩溃日志每次覆盖，用户导出「近 7 天」时
+        # 前面几次的崩溃就没了，只留最后一次不够看出「反复崩」这个特征
+        applog.record_exception(exc_type, exc, tb)
         try:
             from PySide6.QtWidgets import QApplication, QMessageBox
 
@@ -284,6 +288,24 @@ def _run_selftest() -> int:
             import shutil as _shutil
 
             _shutil.rmtree(probe_dir, ignore_errors=True)
+
+        # 日志导出：窗口版 exe 里没有控制台，这条链路断了用户就交不出任何线索。
+        # 用临时 base 起一份日志再打包，不往用户真实日志里塞探针。
+        from wbsync import applog as _applog
+
+        log_probe = Path(_tempfile.mkdtemp(prefix="wbsync-log-probe-"))
+        try:
+            _applog.write("INFO", "selftest 探针", log_probe)
+            _res = _applog.export(log_probe / "probe.zip", base=log_probe)
+            with _zipfile.ZipFile(_res.path) as _z:
+                _names = _z.namelist()
+            if not any(n.startswith("logs/") for n in _names) or "系统信息.txt" not in _names:
+                raise RuntimeError(f"日志包内容不完整：{_names}")
+            lines.append(f"log: 导出链路正常（{len(_names)} 个文件，{_res.lines} 行）")
+        finally:
+            import shutil as _shutil
+
+            _shutil.rmtree(log_probe, ignore_errors=True)
     except Exception:
         ok = False
         lines.append("wbsync 核心 FAILED:\n" + traceback.format_exc())
@@ -400,6 +422,8 @@ def _set_taskbar_identity() -> None:
 
 
 def main() -> int:
+    # 日志最先就位：启动阶段就失败的情况（缺 DLL、Qt 起不来）恰恰最需要留证据
+    applog.setup(__version__)
     _install_crash_log()
     # 放在最前：查询版本的场景不该去加载 Qt
     if "--version" in sys.argv or "-V" in sys.argv:

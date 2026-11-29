@@ -1,4 +1,4 @@
-"""会话列表 —— 对话区平铺会话，工作区按「空间 → 会话」分组的紧凑列表。
+"""会话列表 —— 按文件夹分组：一级是文件夹（工作空间），二级是挂在该文件夹下的会话。
 
 ## 为什么长成客户端那样
 
@@ -16,14 +16,27 @@
 标题被压到只剩半句时，比对就没法做了。放第二行既保住宽度，
 又让第一行与客户端严丝合缝。
 
-## 为什么对话是两级、工作区是三级
+## 为什么文件夹是一级（2026-11-29 起）
 
-客户端左栏分「对话」和「工作区」两个区。工作区的二级是**空间名**，同一项目
-几十条会话能一键收起，这层要留。对话区原来的二级是**日期/时间戳目录**
-（`2026-11-02-14-14-08`），可它只是客户端给临时会话起的容器名：一条会话
-一个组、默认还收起，找会话得先点开一层才看得见标题。2026-11-11 起去掉
-这一层，对话区直接平铺会话名称，按最近活动倒序；行内第二行仍写相对时间，
-日期信息没有丢。
+旧版是「对话 / 工作区」两个一级分区，空间名挂在「工作区」下面当二级 ——
+用户要先展开「工作区」才看得见自己的项目，而实际使用时**文件夹才是分组的
+主体**：一个项目就是一行，不该再套一层"所有项目"的壳。所以现在：
+
+- 一级 = 文件夹（工作空间名，撞名时补上级路径），直接贴左；
+- 二级 = 挂在该文件夹下的会话，缩进一级。
+
+「对话」保留为一级分组：它们没有真实工作目录（只是客户端给的临时时间戳
+目录），归到任何一个项目文件夹都是错的，单独成一组最诚实。
+
+节点键沿用 `工作区|<空间路径>`：改结构不该让用户已经调好的展开/收起状态
+整体失效 —— 键是内部标识，界面上早就不出现「工作区」这个词了。
+
+## 为什么对话区不再分日期层
+
+对话区原来的二级是**日期/时间戳目录**（`2026-11-02-14-14-08`），可它只是
+客户端给临时会话起的容器名：一条会话一个组、默认还收起，找会话得先点开
+一层才看得见标题。2026-11-11 起去掉这一层，对话区直接平铺会话名称，按最近
+活动倒序；行内第二行仍写相对时间，日期信息没有丢。
 
 `spaces.group_sessions` 仍返回对话的日期分组 —— 对齐、逐条选择、同步计划、
 切换向导四个界面还在用。归组逻辑不动，只在**本列表**渲染时换成平铺，
@@ -31,10 +44,8 @@
 
 ## 缩进是层级的一部分
 
-工作区的三级必须**逐级右移**：一级贴左、二级 +16、三级再 +16。若三级都对齐
-在 x=13，一眼看过去就是三排并列的列表，"谁属于谁"只能靠猜。对话区的行虽然
-直接挂在一级下，仍沿用 INDENT_ROW —— 两个区的会话标题左缘要落在同一条竖线
-（30px）上，否则切来切去会显得错位。
+会话行沿用 INDENT_ROW：文件夹名贴左（x=0），会话标题落在约 30px。若两者
+都对齐在 x=13，一眼看过去就是两排并列的列表，"哪条在哪个文件夹下"只能靠猜。
 
 ## 选中态只改两行
 
@@ -232,6 +243,7 @@ class GroupHeader(QWidget):
         collapsed: bool,
         level: int = 0,
         parent=None,
+        key_hint: str = "",
     ) -> None:
         super().__init__(parent)
         self.space = key          # 旧名保留：信号载荷与折叠偏好都按它走
@@ -246,7 +258,11 @@ class GroupHeader(QWidget):
         # 括号留给固定分区，圆点留给容器，两种写法一眼能分出层级
         self._label = label
         self._text = f"{label} ({count})" if level == 0 else f"{label} · {count} 条"
-        self.setToolTip(f"{self._text}（点击{'展开' if collapsed else '收起'}）\n{key}")
+        # `key` 是内部节点键（`工作区|<路径>`），直接铺进提示会露出「工作区」这个
+        # 界面上已经不存在的词；`key_hint` 让人看的是真实路径。
+        self.setToolTip(
+            f"{self._text}（点击{'展开' if collapsed else '收起'}）\n{key_hint or key}"
+        )
 
         row = QHBoxLayout(self)
         # 缩进只加在左边距上：箭头与名字一起右移，二级的名字才会落在三级
@@ -448,11 +464,12 @@ class SessionRow(QFrame):
 
 
 class SessionList(QScrollArea):
-    """会话列表：对话区平铺会话，工作区按「空间 → 会话」分组。
+    """会话列表：一级是文件夹（含「对话」），二级是挂在该文件夹下的会话。
 
     节点键（写进折叠偏好文件，必须稳定）：
-    - 一级：`对话` / `工作区`
-    - 二级：`工作区|<小写空间路径>`
+    - `对话`                     —— 没有真实工作目录的会话
+    - `工作区|<小写空间路径>`    —— 一个文件夹一行；键沿用旧格式，
+      已经调好的展开/收起状态不必迁移就能继续生效
     - 旧偏好里的 `对话|<时间戳目录或日期>` 已无对应节点，加载后自然被忽略。
     """
 
@@ -502,9 +519,9 @@ class SessionList(QScrollArea):
     def set_state(self, collapsed: set[str], expanded: set[str] | None = None) -> None:
         """注入折叠偏好。
 
-        一级默认**展开**、二级默认**收起**（"展开到二级"）：二级是几十个
-        空间，全开就是铺满标题的墙；全收又什么都看不见。存「收起的」与
-        「展开过的」两套名单才分得清「用户展开过」和「从没碰过」。
+        现在一级就是文件夹、默认**展开**：一屏只有几个项目，展开后正好看全。
+        `expanded` 是 v1.16 及以前「二级空间默认收起」那套留下的名单，加载
+        之后没有对应节点，留着只为不丢老文件里的数据。
         """
         self._collapsed = set(collapsed or ())
         self._expanded = set(expanded or ())
@@ -531,13 +548,10 @@ class SessionList(QScrollArea):
         # 平铺的 chats，直接挂到一级节点下；工作区照旧按空间分组。
         if grouped.chats:
             self._build_chat_root(self.ROOT_CHAT, len(grouped.chats), grouped.chats)
-        if grouped.spaces:
-            self._build_root(
-                self.ROOT_SPACE,
-                sum(g.count for g in grouped.spaces),
-                grouped.spaces,
-                "工作区的二级是工作空间名（同名的两个目录会在名字前补上级路径）",
-            )
+        # 每个文件夹一行一级标题：不再套「工作区」这层壳 —— 用户要看的第一个
+        # 名字就是项目名，而不是"所有项目"这个容器
+        for group in grouped.spaces:
+            self._build_folder_root(group)
 
         self._apply_visibility()
 
@@ -571,31 +585,43 @@ class SessionList(QScrollArea):
         for record in sorted(chats, key=spaces._activity, reverse=True):
             self._add_row(record, key)
 
-    def _build_root(self, key: str, count: int, groups, tip: str) -> None:
-        """铺一级（工作区）及其下所有空间分组与会话行。"""
-        self._add_header(key, key, count, level=0, parent_key="", tip=tip)
-        self._roots.append(key)
-        for group in groups:
-            node_key = f"{key}|{group.key}"
-            self._add_header(
-                node_key,
-                group.label,
-                group.count,
-                level=1,
-                parent_key=key,
-                tip=group.path or group.key,
-            )
-            for record in group.items:
-                self._add_row(record, node_key)
+    def _build_folder_root(self, group) -> None:
+        """一个文件夹＝一条一级标题，其下直接列属于它的会话。
+
+        键仍写成 `工作区|<空间路径>`：结构改了，但用户已经收起的那些文件夹
+        不该跟着全部弹开（偏好文件里存的就是这个键）。
+
+        文件夹默认**展开** —— 一屏只有几个项目，展开后正好一屏看完；
+        收起是用户主动做的瘦身动作，记在收起名单里。
+        """
+        node_key = f"{self.ROOT_SPACE}|{group.key}"
+        self._add_header(
+            node_key,
+            group.label,
+            group.count,
+            level=0,
+            parent_key="",
+            tip_key=group.path or group.key,
+        )
+        self._roots.append(node_key)
+        for record in group.items:
+            self._add_row(record, node_key)
 
     def _add_header(
-        self, key: str, label: str, count: int, level: int, parent_key: str, tip: str = ""
+        self,
+        key: str,
+        label: str,
+        count: int,
+        level: int,
+        parent_key: str,
+        tip: str = "",
+        tip_key: str = "",
     ) -> GroupHeader:
         collapsed = key in self._collapsed
         if level == 1 and not collapsed:
             # 二级要看「用户是否展开过」：默认收起，只有记在展开名单里才打开
             collapsed = key not in self._expanded
-        head = GroupHeader(key, label, count, collapsed, level)
+        head = GroupHeader(key, label, count, collapsed, level, key_hint=tip_key)
         if tip:
             head.setToolTip(head.toolTip() + f"\n{tip}")
         head.toggled.connect(self._on_group_toggled)
@@ -730,13 +756,13 @@ class SessionList(QScrollArea):
 
     @property
     def group_count(self) -> int:
-        """二级分组个数（工作区空间；对话区已平铺）。"""
-        return sum(1 for head in self._headers.values() if head.level == 1)
+        """文件夹分组个数（不含「对话」区）—— 一级标题里除对话外的那些。"""
+        return sum(1 for key in self._roots if key != self.ROOT_CHAT)
 
     def node(self, key: str) -> GroupHeader | None:
         """按名字或节点键取分组头。
 
-        三种写法都接受：完整节点键（`工作区|d:/work/ws1`）、二级裸键、二级**显示名**
+        三种写法都接受：完整节点键（`工作区|d:/work/ws1`）、文件夹裸键、**显示名**
         （`WS1`）。键是路径（小写、带盘符），显示名是人看的那半截 —— 冒烟与单测
         按显示名取，让人自己去拼 `工作区|` 前缀太容易写错。
         """
@@ -747,7 +773,7 @@ class SessionList(QScrollArea):
             if hit is not None:
                 return hit
         for head in self._headers.values():
-            if head.level == 1 and head.name() == key:
+            if head.name() == key:
                 return head
         return None
 
