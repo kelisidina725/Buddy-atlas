@@ -50,6 +50,7 @@ _tools/
 fix_space_refs.py
 fix_duplicates.py
 run_fix_duplicates.bat
+run_fix_space.bat
 
 # ===== 编辑器与系统 =====
 .vscode/

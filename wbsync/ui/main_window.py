@@ -2118,13 +2118,20 @@ class MainWindow(QMainWindow):
                 act_u.blockSignals(True)
                 act_u.setChecked(self._only_unmapped)
                 act_u.blockSignals(False)
-        # 「修复悬挂的空间引用」：只有确实有悬空项时才出现（0 条时藏着）
+        # 「修复悬挂的空间引用」：悬空项或可补建空间，任一非空才出现
         act_fix = getattr(self, "act_spacefix", None)
         if act_fix is not None:
-            act_fix.setText(
-                f"修复悬挂的空间引用（{dangling}）" if dangling else "修复悬挂的空间引用"
-            )
-            act_fix.setVisible(dangling > 0)
+            n_new = len(self._space_creations())
+            if dangling and n_new:
+                text = f"修复空间引用（悬空 {dangling} · 可补建 {n_new}）"
+            elif n_new:
+                text = f"补建空间并挂接（{n_new}）"
+            elif dangling:
+                text = f"修复悬挂的空间引用（{dangling}）"
+            else:
+                text = "修复悬挂的空间引用"
+            act_fix.setText(text)
+            act_fix.setVisible(bool(dangling or n_new))
 
     def _update_summary(self, rows: list[inventory.SessionRecord]) -> None:
         inv = self._inv
@@ -2592,8 +2599,33 @@ class MainWindow(QMainWindow):
         self._apply_filter()
 
     # ============================================================ 空间引用修复
+    def _space_creations(self) -> list:
+        """可补建空间的候选（只读），按库文件签名缓存。
+
+        `_update_chip_labels` 每次筛选/输入都会跑，而这活要开一份会话库副本
+        （实测 ~25ms）。库没写过就不重算：签名 = mtime + 大小。
+        """
+        db = paths.workbuddy_db_path()
+        try:
+            st = db.stat()
+            sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return []
+        cache = getattr(self, "_creations_cache", None)
+        if cache is not None and cache[0] == sig:
+            return cache[1]
+        out: list = []
+        try:
+            _, index = spacelink.plan(db)
+            if index is not None:
+                out = spacelink.plan_creations(db, index)
+        except Exception:  # noqa: BLE001 - 扫描失败只影响入口计数，不弹窗
+            out = []
+        self._creations_cache = (sig, out)
+        return out
+
     def _fix_dangling_spaces(self) -> None:
-        """把指向本机不存在空间的会话改挂到本机空间（或置空）。
+        """把指向本机不存在空间的会话改挂到本机空间，必要时补建空间。
 
         跨机导入只搬 `sessions` 表，源机的 `space_id` 一起带了过来；本机没有那行
         空间，客户端就挂不上分组 —— 实测 12 条悬空里客户端只渲染了 4 条。
@@ -2614,35 +2646,56 @@ class MainWindow(QMainWindow):
                 "这个客户端版本没有「空间」表，无需修复。",
             )
             return
-        if not items:
+        try:
+            creations = spacelink.plan_creations(db, index)
+        except Exception:  # noqa: BLE001 - 补建只是附加选项，扫不出来就当没有
+            creations = []
+        if not items and not creations:
             QMessageBox.information(
-                self, "修复悬挂的空间引用", "没有悬挂的空间引用，会话库是干净的。"
+                self,
+                "修复悬挂的空间引用",
+                "没有悬挂的空间引用，也没有需要补建的空间，会话库是干净的。",
             )
             return
 
         remap = [i for i in items if i.why == spacelink.REMAP]
         clear = [i for i in items if i.why != spacelink.REMAP]
-        head = f"共 {len(items)} 条会话指向本机不存在的空间。"
-        body = [
-            head,
-            "",
-            f"· {len(remap)} 条能按目录改挂到本机同名空间",
-            f"· {len(clear)} 条本机找不到对应目录，置空后由客户端按目录归组",
-            "",
-        ]
-        for it in items[:6]:
-            body.append(f"· {it.title[:24] or it.cid[:8]}　{it.action_label}")
-        if len(items) > 6:
-            body.append("· …")
+        body = []
+        if items:
+            body.append(f"共 {len(items)} 条会话指向本机不存在的空间。")
+            body += [
+                "",
+                f"· {len(remap)} 条能按目录改挂到本机同名空间",
+                f"· {len(clear)} 条本机找不到对应目录，置空后由客户端按目录归组",
+                "",
+            ]
+            for it in items[:6]:
+                body.append(f"· {it.title[:24] or it.cid[:8]}　{it.action_label}")
+            if len(items) > 6:
+                body.append("· …")
+        if creations:
+            if body:
+                body.append("")
+            body.append(
+                f"另有 {sum(c.count for c in creations)} 条会话的目录在本机存在，"
+                f"但当前账号名下没有对应空间（共 {len(creations)} 个目录）。"
+            )
+            body.append("补建空间后这些会话会挂进空间分组，客户端才有「＋新建任务」。")
+            body.append("")
+            for c in creations[:6]:
+                body.append(f"· {c.name}（{c.count} 条）　{c.folder}")
+            if len(creations) > 6:
+                body.append("· …")
         body += [
             "",
-            "改的是 sessions.space_id 这一列，正文与云端映射不动；写前整库备份。",
+            "改的是 sessions.space_id，补建会新增 spaces / space_folders 行；"
+            "正文与云端映射不动，写前整库备份。",
             "必须先完全退出 WorkBuddy（客户端开着会把它内存里的值写回去）。",
         ]
 
         box = QMessageBox(self)
-        box.setWindowTitle("修复悬挂的空间引用")
-        box.setText("要把这些会话重新挂到本机的空间上吗？")
+        box.setWindowTitle("修复空间引用")
+        box.setText("要按上面的方式处理这些会话吗？")
         box.setInformativeText("\n".join(body))
         ok = box.addButton("修复", QMessageBox.ButtonRole.AcceptRole)
         box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
@@ -2661,8 +2714,17 @@ class MainWindow(QMainWindow):
             )
             return
 
+        created = attached = changed = 0
+        backups = []
         try:
-            changed, backup = spacelink.repair(db, items)
+            if creations:
+                created, attached, bak = spacelink.create_and_attach(db, creations)
+                if bak is not None:
+                    backups.append(bak)
+            if items:
+                changed, bak = spacelink.repair(db, items)
+                if bak is not None:
+                    backups.append(bak)
         except guard.ClientRunningError:
             QMessageBox.information(
                 self, "请先退出 WorkBuddy", "WorkBuddy 正在运行，退出后再试一次。"
@@ -2676,12 +2738,20 @@ class MainWindow(QMainWindow):
             )
             return
 
-        tail = f"\n备份：{backup.root}" if backup is not None and backup.files else ""
+        self._creations_cache = None
+        lines = []
+        if created:
+            lines.append(f"补建 {created} 个空间，挂接 {attached} 条会话。")
+        if changed:
+            lines.append(f"改写 {changed} 条会话的空间引用。")
+        tail = ""
+        roots = [str(b.root) for b in backups if b is not None and b.files]
+        if roots:
+            tail = "\n备份：" + "；".join(roots)
         QMessageBox.information(
             self,
             "修复完成",
-            f"已改写 {changed} 条会话的空间引用。{tail}\n\n"
-            "重启 WorkBuddy 后，这些会话会挂回对应的工作空间。",
+            "\n".join(lines) + tail + "\n\n重启 WorkBuddy 后，这些会话会挂回对应的工作空间。",
         )
         self._rescan_current()
 

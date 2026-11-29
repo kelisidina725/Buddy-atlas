@@ -19,17 +19,36 @@
 - `spaces` 表不存在（老客户端）→ `load()` 返回 None，调用方一律原样保留，不改数据。
 - `spaces.deleted_at` 不参与过滤：本机两行的值都是 -1 而客户端照常显示它们，
   按它过滤会把唯一两个真实空间判成不存在。
-- 不新建空间行：凭空造 `spaces` 记录等于替客户端做它没做的决定，
-  而且 `device_id` / `sort_order` 这些列我们填不出正确值。
+
+## 补建空间（`create_and_attach`）
+
+换账号 / 跨账号复制之后，「当前账号名下没有对应目录的空间」是常态：`localize()`
+把引用置空后客户端只能按 cwd 兜底，渲染成「工作区」分组 —— 那种分组**没有**
+「新建任务」按钮（实测判定见 `FlatSpaceHeader`：`!!spaceMeta && !isClawPath`，
+分组挂不上 `spaces` 行就没有 spaceMeta）。
+
+这里允许在满足三个前提下替客户端补一行空间：
+  1. 会话的 cwd 是本机真实存在的目录，且不是客户端自己建的时间戳工作区；
+  2. 当前账号名下确实没有指向该目录的空间（有就交给 `localize()` remap）；
+  3. 调用方显式确认（界面里是勾选后的确认框，不是自动跑）。
+
+字段取值不是猜的，按客户端自己写的行对齐：`device_id` 取本机 `~/.workbuddy/device-id`
+（与 `spaces` 里本机行逐字节相同）；`create_folder_path` 按客户端惯例在
+`~/WorkBuddy/spaces/<时间戳>` 新建一个专属空目录 —— 不能拿项目目录顶上，
+客户端删空间时会连那个目录一起处理；真实目录另记 `space_folders`，
+`primary_folder_path` 就是它。`sort_order` 取该账号最大值 +1。
 """
 from __future__ import annotations
 
 import os
+import re
 import sqlite3
+import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import dbcopy, guard, rehome
+from . import dbcopy, guard, paths, rehome
 
 # localize() 的三种结局
 KEPT = "kept"          # 原引用在本机有效（或本来就为空）
@@ -257,9 +276,246 @@ def repair(
     return changed, backup
 
 
-def selftest_line(base: str | os.PathLike[str] | None = None) -> str:
-    from . import paths
+CREATED = "created"    # 补建空间后挂过去
 
+# 客户端自己建的临时工作区目录名：2026-11-02-14-14-08 / 2026_11_28_00-21-11
+_AUTO_DIR_RE = re.compile(
+    r"^\d{4}[-_]\d{2}[-_]\d{2}(?:[-_]\d{2}[-_]\d{2}[-_]\d{2})?$"
+)
+
+
+@dataclass(frozen=True)
+class Creation:
+    """一条待补建的本机空间：把某个目录在当前账号下登记成空间。
+
+    `members` 是「要挂过去的会话 + 建空间那一刻它原来的 space_id」（空串表示 NULL）。
+    旧值一并记住，是为了和 `repair()` 一样有一道乐观锁：扫描到写入之间客户端
+    或别的流程动过这条会话，就跳过，不拿旧判断覆盖新状态。
+    """
+
+    uid: str
+    folder: str
+    name: str
+    members: tuple[tuple[str, str], ...] = ()
+
+    @property
+    def cids(self) -> tuple[str, ...]:
+        return tuple(cid for cid, _ in self.members)
+
+    @property
+    def count(self) -> int:
+        return len(self.members)
+
+
+def is_auto_workspace(folder: object) -> bool:
+    """`~/WorkBuddy/<时间戳>`、`~/WorkBuddy/spaces/<时间戳>` 这类客户端自建目录。
+
+    这些目录归「对话」，客户端不把它们当工作区；给它们补空间等于替用户
+    造一个他没建的工程，所以一律排除。
+    """
+    n = rehome.normalize(str(folder or ""))
+    if not n:
+        return False
+    parts = [p for p in n.split("/") if p]
+    if len(parts) < 2 or not _AUTO_DIR_RE.match(parts[-1]):
+        return False
+    root = [p.lower() for p in rehome.normalize(str(Path.home() / "WorkBuddy")).split("/") if p]
+    return [p.lower() for p in parts[: len(root)]] == root
+
+
+def plan_creations(
+    db_path: str | os.PathLike[str],
+    index: SpaceIndex | None,
+    exists=None,
+) -> list[Creation]:
+    """只读扫描：哪些 (账号, 目录) 值得补一个本机空间。不写任何东西。
+
+    判定口径与 `localize()` 一致：`localize()` 能 remap 的就不会出现在这里；
+    剩下的才按目录归并。`exists` 可注入，单测用来绕开真实磁盘。
+    """
+    if index is None:
+        return []
+    db_path = Path(db_path)
+    if not db_path.is_file():
+        return []
+    isdir = exists or (lambda p: os.path.isdir(p))
+
+    with dbcopy.readonly_db_copy(db_path) as conn:
+        cols = {r[1] for r in conn.execute('PRAGMA table_info("sessions")')}
+        if not {"id", "cwd", "space_id"} <= cols:
+            return []
+        deleted_col = "deleted_at" if "deleted_at" in cols else ""
+        select = ", ".join(
+            c for c in ("id", "cwd", "space_id", "user_id", deleted_col) if c
+        )
+        groups: dict[tuple[str, str], list[tuple[str, str]]] = {}
+        folders: dict[tuple[str, str], str] = {}
+        for r in conn.execute(f'SELECT {select} FROM "sessions"'):
+            d = dict(r)
+            if deleted_col and (d.get(deleted_col) or -1) >= 0:
+                continue  # 已删除的会话不占空间
+            uid = str(d.get("user_id") or "")
+            if not uid:
+                continue
+            cwd = rehome.normalize(str(d.get("cwd") or ""))
+            if not cwd or is_auto_workspace(cwd) or not isdir(cwd):
+                continue
+            key = path_key(cwd)
+            sid = str(d.get("space_id") or "")
+            if sid and sid in index.ids and index.owner.get(sid, "") in ("", uid):
+                continue  # 已经挂在本账号的空间上
+            if index.by_uid_path.get((uid, key)):
+                continue  # 本账号有同名目录的空间：交给 localize() remap
+            hit = index.by_path.get(key)
+            if hit and index.owner.get(hit, "") in ("", uid):
+                continue
+            groups.setdefault((uid, key), []).append((str(d.get("id") or ""), sid))
+            folders[(uid, key)] = cwd
+
+    out = [
+        Creation(
+            uid=uid,
+            folder=folders[(uid, key)],
+            name=Path(folders[(uid, key)]).name,
+            members=tuple(sorted(members)),
+        )
+        for (uid, key), members in groups.items()
+    ]
+    out.sort(key=lambda c: (c.uid, c.folder.lower()))
+    return out
+
+
+def _device_id(base: str | os.PathLike[str] | None = None) -> str:
+    p = paths.session_data_dir(base) / "device-id"
+    try:
+        v = p.read_text(encoding="utf-8").strip()
+    except OSError:
+        v = ""
+    if not v:
+        raise RuntimeError("读不到本机 device-id，无法登记空间（先启动一次客户端）")
+    return v
+
+
+def _new_space_dir(base: str | os.PathLike[str] | None = None) -> str:
+    """按客户端惯例新建空间专属目录，返回 Windows 形式路径。"""
+    home = Path(base) if base is not None else Path.home()
+    root = home / "WorkBuddy" / "spaces"
+    root.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y_%m_%d_%H-%M-%S")
+    cand = root / stamp
+    i = 2
+    while cand.exists():
+        cand = root / f"{stamp}-{i}"
+        i += 1
+    cand.mkdir()
+    return str(cand)
+
+
+def create_and_attach(
+    db_path: str | os.PathLike[str],
+    creations: list[Creation],
+    base: str | os.PathLike[str] | None = None,
+) -> tuple[int, int, guard.Backup | None]:
+    """写库：补建空间行并把会话挂过去。返回 (空间数, 会话数, 备份)。"""
+    if not creations:
+        return 0, 0, None
+    db_path = Path(db_path)
+    guard.assert_safe_to_write()
+    device = _device_id(base)
+    backup = guard.create_backup([db_path], base=base, label="space-new")
+
+    created = attached = 0
+    # ★ 原地事务写，**不走 DbEditSession 的整库替换**。
+    #   整库替换会换掉文件身份并删掉 -wal/-shm，2026-11-29 实测触发过一次
+    #   客户端启动期 `Fatal error: unable to open database file`（daemon 重试
+    #   3 次后放弃，启动链中止）。原地写在事务里改，伴生文件始终是客户端自己
+    #   留下的那套，不需要它做任何 WAL 恢复；失败则回滚，原库不动。
+    conn = sqlite3.connect(
+        str(db_path), timeout=guard.BUSY_TIMEOUT, isolation_level=None
+    )
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        if not dbcopy.table_exists(conn, "spaces"):
+            raise RuntimeError("本机没有 spaces 表，无法补建空间")
+        cols = {r[1] for r in conn.execute('PRAGMA table_info("spaces")')}
+        has_folders = dbcopy.table_exists(conn, "space_folders")
+        has_sessions = dbcopy.table_exists(conn, "sessions")
+        if not has_sessions:
+            raise RuntimeError("本机没有 sessions 表，无法挂接会话")
+        now = int(time.time() * 1000)
+
+        for c in creations:
+            sid = str(uuid.uuid4())
+            order = conn.execute(
+                'SELECT MAX(sort_order) FROM "spaces" WHERE user_id = ?', (c.uid,)
+            ).fetchone()
+            next_order = int(order[0] or 0) + 1 if order else 1
+            folder_win = str(Path(c.folder))
+            values = {
+                "id": sid,
+                "user_id": c.uid,
+                "device_id": device,
+                "name": c.name,
+                "primary_folder_path": folder_win,
+                "create_folder_path": _new_space_dir(base),
+                "pinned": 0,
+                "sort_order": next_order,
+                "status": "active",
+                "transport": "local",
+                "conversation_origin": None,
+                "deleted_at": -1,
+                "created_at": now,
+                "updated_at": now,
+                "source_kind": "user",
+            }
+            # 老库可能少几列（source_kind 是后加的）：按实际列裁一遍，别整行硬插
+            present = {k: v for k, v in values.items() if k in cols}
+            keys = list(present)
+            conn.execute(
+                'INSERT INTO "spaces" (%s) VALUES (%s)'
+                % (",".join(f'"{k}"' for k in keys), ",".join("?" * len(keys))),
+                tuple(present[k] for k in keys),
+            )
+            if has_folders:
+                conn.execute(
+                    'INSERT OR REPLACE INTO "space_folders" (space_id, path, sort_order)'
+                    " VALUES (?, ?, 0)",
+                    (sid, folder_win),
+                )
+            for cid, old in c.members:
+                cur = conn.execute(
+                    'SELECT space_id FROM "sessions" WHERE id = ?', (cid,)
+                ).fetchone()
+                if cur is None or str(cur[0] or "") != old:
+                    continue  # 扫描后被改过：不覆盖
+                conn.execute(
+                    'UPDATE "sessions" SET space_id = ? WHERE id = ?', (sid, cid)
+                )
+                attached += 1
+            created += 1
+
+        conn.execute("COMMIT")
+        # 交付一个干净的 WAL 状态：客户端启动时不必先做 checkpoint
+        try:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        except sqlite3.Error:
+            pass
+    except BaseException:
+        try:
+            conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        raise
+    finally:
+        conn.close()
+
+    if not guard.verify_db_readable(db_path, "sessions"):
+        raise RuntimeError("写后校验失败：会话库未通过可读性检查，请从备份恢复")
+    return created, attached, backup
+
+
+def selftest_line(base: str | os.PathLike[str] | None = None) -> str:
     p = paths.workbuddy_db_path(base)
     if not p.is_file():
         return "spacelink: 未找到会话库（跳过）"
@@ -270,7 +526,11 @@ def selftest_line(base: str | os.PathLike[str] | None = None) -> str:
     if index is None:
         return "spacelink: 老客户端无 spaces 表，跳过"
     n_remap = sum(1 for i in items if i.why == REMAP)
+    try:
+        n_new = len(plan_creations(p, index))
+    except Exception:  # noqa: BLE001
+        n_new = 0
     return (
         f"spacelink: 本机空间 {len(index.spaces)} 个，"
-        f"悬空引用 {len(items)} 条（可归组 {n_remap}）"
+        f"悬空引用 {len(items)} 条（可归组 {n_remap}），可补建空间 {n_new} 个"
     )
