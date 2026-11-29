@@ -205,6 +205,24 @@ v1.16.4 起（外部切号当场发现，账号名单不再只看会话库）：
   `AccountInfo.has_local_data` 是这个判定的唯一出口。
 - 主账号判定不变（仍要求 `user-<uid>-personal/` 存在）：新切来的账号会被正确打上
   「当前登录」徽标，默认名先用「历史账号」，客户端以它启动一次后即补齐。
+
+v1.16.5 起（同步来的会话重新拿到「+新建任务」）：
+- **补建本机空间**：跨账号复制 / 换账号同步过来的会话，`space_id` 指向源账号的空间；
+  本账号名册里没有那一行，客户端就挂不上 `spaceMeta`，分组退化成「工作区」——
+  那种分组**从不渲染**「+新建任务」（`FlatSpaceHeader` 的判定是
+  `!!spaceMeta && !isClawPath(createFolderPath)`）。`spacelink.plan_creations` 按
+  `(账号, 目录)` 归并候选，只认 `cwd` 真实存在、且不在 `~/WorkBuddy/<时间戳>`
+  自动工作区里的会话；`create_and_attach` 补 `spaces` + `space_folders` 行并挂接。
+  字段不是猜的，逐项对齐客户端自己写的行：`device_id` 取本机 `~/.workbuddy/device-id`，
+  `create_folder_path` 新建 `~/WorkBuddy/spaces/<时间戳>` 专属空目录（不能拿项目目录
+  顶，客户端删空间会连带处理那个目录），`primary_folder_path` 指真实目录，
+  `sort_order` 取账号内 max+1。
+- 会话页「修复悬挂的空间引用」扩展为 **补建 → 按目录改挂 → 置空** 一次走完，
+  菜单文案随悬空 / 可补建数量变化；候选扫描按库文件签名缓存，输入筛选不重算。
+- **这一处写入改成原地事务**（`BEGIN IMMEDIATE` / 语句 / `COMMIT` /
+  `wal_checkpoint(TRUNCATE)`），不再走 `DbEditSession` 的整库替换：整库替换会换掉
+  文件身份并删掉 `-wal`/`-shm`，实测让客户端启动期报
+  `unable to open database file`、daemon 重试 3 次后中止整条启动链。失败回滚，原库不动。
 """
 
 # 版本号唯一数据源。打包时 wbsync.spec 从这里读取并写入 exe 的文件属性，
@@ -214,4 +232,4 @@ v1.16.4 起（外部切号当场发现，账号名单不再只看会话库）：
 #   内部修订 —— 只加最后一位：1.6.5 → 1.6.6
 #   正式发版 —— 第二位 +1、第三位归 0：1.6.6 → 1.7.0
 # 所以对外可见的 Release 版本号永远以 `.0` 结尾，内部快照永远是 `.n`（n ≥ 1）。
-__version__ = "1.16.4"
+__version__ = "1.16.5"
