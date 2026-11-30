@@ -225,6 +225,34 @@ def _run_selftest() -> int:
             raise AssertionError(f"Atom 降级解析异常：{_atom_info}")
         lines.append("updater: Atom 降级解析就绪（离线探针，未发起请求）")
 
+        # 更新渠道：Release 上同时挂 Setup 与免安装版两个 .exe，必须按渠道
+        # 精确取附件 —— 否则「取第一个 .exe」会随上传顺序变化，可能把安装包
+        # 当成可覆盖的单文件下给用户。这里离线验证选择逻辑与装法识别。
+        _assets = [
+            {"name": "Buddy-atlas-Setup.exe", "browser_download_url": "https://x/s",
+             "size": 1, "digest": "sha256:aa"},
+            {"name": "Buddy-atlas.exe", "browser_download_url": "https://x/e",
+             "size": 2, "digest": "sha256:bb"},
+        ]
+        _portable = _updater._pick_asset(_assets, _updater.CHANNEL_PORTABLE)
+        _installer = _updater._pick_asset(_assets, _updater.CHANNEL_INSTALLER)
+        if (_portable or {}).get("name") != _updater.PORTABLE_ASSET:
+            raise AssertionError(f"免安装版渠道取错附件：{_portable}")
+        if (_installer or {}).get("name") != _updater.INSTALLER_ASSET:
+            raise AssertionError(f"安装版渠道取错附件：{_installer}")
+        if _updater._pick_asset(_assets[:1], _updater.CHANNEL_PORTABLE) is not None:
+            raise AssertionError("只有安装包时不该把它当成免安装版")
+        if _updater._select_asset(_assets[:1], _updater.CHANNEL_PORTABLE)[1] != _updater.CHANNEL_INSTALLER:
+            raise AssertionError("只有安装包时没回退到安装版渠道")
+        if _updater._select_asset(_assets[1:], _updater.CHANNEL_INSTALLER)[1] != _updater.CHANNEL_PORTABLE:
+            raise AssertionError("只有 exe 时没回退到免安装版渠道")
+        if _updater._select_asset([], _updater.CHANNEL_PORTABLE)[0] is not None:
+            raise AssertionError("没有附件时不该选出任何东西")
+        _ch = _updater.detect_channel()
+        if _ch not in (_updater.CHANNEL_PORTABLE, _updater.CHANNEL_INSTALLER):
+            raise AssertionError(f"装法识别结果非法：{_ch}")
+        lines.append(f"updater: 双渠道就绪（当前识别为 {_updater.CHANNEL_LABELS[_ch]}）")
+
         # 本机账号对齐（并集）与 settings.json 行为开关
         from wbsync import align as _align
         from wbsync import config_items as _ci

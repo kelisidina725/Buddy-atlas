@@ -24,11 +24,17 @@ import json
 import os
 import re
 import ssl
+import sys
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
+
+try:  # 仅 Windows 有意义；非 Windows 上退回免安装版判断
+    import winreg
+except ImportError:  # pragma: no cover - 打包目标固定是 Windows
+    winreg = None
 
 REPO = "kelisidina725/Buddy-atlas"
 LATEST_API = f"https://api.github.com/repos/{REPO}/releases/latest"
@@ -38,9 +44,36 @@ _USER_AGENT = "Buddy-atlas-update-check"
 _CHUNK = 64 * 1024
 _ATOM_NS = "{http://www.w3.org/2005/Atom}"
 
+# ---- 更新渠道 ----
+# 同一个 Release 上现在挂两个附件：免安装的单文件 exe 与 Setup 安装包。
+# 渠道决定「按哪份附件升级」：按 exe 放进来的就该继续拿 exe 覆盖，按装
+# 装包装上的就该再跑一遍安装包（它会沿用原目录就地升级）。渠道默认由
+# 当前程序是怎么装上的自动判断，也允许在对话框里手动切换。
+CHANNEL_PORTABLE = "portable"
+CHANNEL_INSTALLER = "installer"
+CHANNEL_LABELS = {
+    CHANNEL_PORTABLE: "免安装版（单文件 exe）",
+    CHANNEL_INSTALLER: "安装版（Setup 安装包）",
+}
+PORTABLE_ASSET = "Buddy-atlas.exe"
+INSTALLER_ASSET = "Buddy-atlas-Setup.exe"
+# Setup 装出来的卸载项与本机默认安装目录，用于判断当前装法
+UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Buddy-atlas"
+
+
 
 class UpdateError(Exception):
     """能直接显示给用户的失败原因。"""
+
+
+@dataclass(frozen=True)
+class ReleaseAsset:
+    """Release 上的一个附件。"""
+
+    name: str
+    url: str
+    size: int
+    digest: str
 
 
 @dataclass(frozen=True)
@@ -58,6 +91,11 @@ class ReleaseInfo:
     # "api" = 来自 releases/latest，字段齐全；"atom" = API 失败后降级读
     # releases.atom 的兜底结果，没有附件元数据，无法程序内下载。
     source: str = "api"
+    # 实际选中的渠道（不是请求的渠道）：请求安装版而该 Release 没挂 Setup
+    # 时会退回免安装版，界面据 channel 与请求值的差异给出提示。
+    channel: str = CHANNEL_PORTABLE
+    # Release 上的全部附件，供界面判断「另一条渠道有没有货」。
+    assets: tuple[ReleaseAsset, ...] = ()
 
     @property
     def has_asset(self) -> bool:
@@ -66,6 +104,10 @@ class ReleaseInfo:
     @property
     def from_fallback(self) -> bool:
         return self.source == "atom"
+
+    def has_channel(self, channel: str) -> bool:
+        name = INSTALLER_ASSET if channel == CHANNEL_INSTALLER else PORTABLE_ASSET
+        return any(a.name.lower() == name.lower() for a in self.assets)
 
 
 def parse_version(text: str) -> tuple[int, int, int] | None:
@@ -126,7 +168,62 @@ def _urlopen(url: str, timeout: float):
             raise first from None
 
 
-def _fetch_latest_api(timeout: float) -> ReleaseInfo:
+def _pick_asset(assets, channel: str) -> dict | None:
+    """按渠道挑附件。纯函数，便于离线自检。
+
+    以前是「取第一个 .exe」—— Release 上同时挂 Setup 与免安装版之后，
+    这个口径取决于附件上传顺序，早晚会把 Setup 当成可覆盖的 exe 下给用户。
+    现在先按文件名精确匹配，再退回特征匹配（安装版看 "setup" 字样，
+    免安装版取不带 setup 的那个）。
+    """
+    exes = [
+        a for a in (assets or [])
+        if isinstance(a, dict) and str(a.get("name", "")).lower().endswith(".exe")
+    ]
+    if not exes:
+        return None
+
+    def lname(a: dict) -> str:
+        return str(a.get("name", "")).lower()
+
+    if channel == CHANNEL_INSTALLER:
+        exact = next((a for a in exes if lname(a) == INSTALLER_ASSET.lower()), None)
+        return exact or next((a for a in exes if "setup" in lname(a)), None)
+
+    exact = next((a for a in exes if lname(a) == PORTABLE_ASSET.lower()), None)
+    return exact or next((a for a in exes if "setup" not in lname(a)), None)
+
+
+def _asset_catalog(assets) -> tuple[ReleaseAsset, ...]:
+    return tuple(
+        ReleaseAsset(
+            name=str(a.get("name") or ""),
+            url=str(a.get("browser_download_url") or ""),
+            size=int(a.get("size") or 0),
+            digest=str(a.get("digest") or ""),
+        )
+        for a in (assets or [])
+        if isinstance(a, dict) and a.get("name")
+    )
+
+
+def _select_asset(assets, channel: str) -> tuple[dict | None, str]:
+    """按渠道选附件，返回（选中的附件, 实际渠道）。
+
+    请求的渠道没货时换另一条兜底：老版本只挂免安装版，某次发版也可能
+    只传了 Setup。实际渠道与请求值不同时，由界面负责说明「已改用另一条」。
+    """
+    picked = _pick_asset(assets, channel)
+    if picked is not None:
+        return picked, channel
+    other = CHANNEL_INSTALLER if channel == CHANNEL_PORTABLE else CHANNEL_PORTABLE
+    alt = _pick_asset(assets, other)
+    if alt is not None:
+        return alt, other
+    return None, channel
+
+
+def _fetch_latest_api(timeout: float, channel: str = CHANNEL_PORTABLE) -> ReleaseInfo:
     """从 releases/latest 读取。字段最全，但 403 限额时会抛 UpdateError。"""
     try:
         with _urlopen(LATEST_API, timeout) as resp:
@@ -143,14 +240,11 @@ def _fetch_latest_api(timeout: float) -> ReleaseInfo:
     if not isinstance(data, dict):
         raise UpdateError("GitHub 返回的格式不对。")
 
-    assets = data.get("assets") or []
-    exe = next(
-        (a for a in assets if isinstance(a, dict)
-         and str(a.get("name", "")).lower().endswith(".exe")),
-        None,
-    )
-    if exe is None:
-        exe = {}
+    raw_assets = data.get("assets") or []
+    # 该 Release 没挂本渠道的附件（老版本只有 exe，或某次只传了 Setup）时
+    # 换另一条渠道兜底，并在界面说明「已改用另一条渠道」。
+    picked, channel_used = _select_asset(raw_assets, channel)
+    exe = picked or {}
 
     tag = str(data.get("tag_name") or "")
     return ReleaseInfo(
@@ -160,13 +254,18 @@ def _fetch_latest_api(timeout: float) -> ReleaseInfo:
         page_url=str(data.get("html_url") or RELEASES_PAGE),
         notes=str(data.get("body") or ""),
         published_at=str(data.get("published_at") or ""),
-        # 附件名固定为 Buddy-atlas.exe（版本由 tag 标识）。这里只是 Release
-        # 没有 exe 附件时的兜底名，供保存对话框预填，不再拼版本号。
-        asset_name=str(exe.get("name") or "Buddy-atlas.exe"),
+        # 附件名固定（版本由 tag 标识）。没有对应附件时按渠道给个兜底名，
+        # 供保存对话框预填，不再拼版本号。
+        asset_name=str(
+            exe.get("name")
+            or (INSTALLER_ASSET if channel_used == CHANNEL_INSTALLER else PORTABLE_ASSET)
+        ),
         asset_url=str(exe.get("browser_download_url") or ""),
         asset_size=int(exe.get("size") or 0),
         asset_digest=str(exe.get("digest") or ""),
         source="api",
+        channel=channel_used,
+        assets=_asset_catalog(raw_assets),
     )
 
 
@@ -249,16 +348,82 @@ def _fetch_latest_atom(timeout: float) -> ReleaseInfo:
     return _parse_atom(raw)
 
 
-def fetch_latest(timeout: float = 10.0) -> ReleaseInfo:
-    """读取最新 Release 的元数据。只查询，不下载任何东西。
+def fetch_latest(timeout: float = 10.0, channel: str = CHANNEL_PORTABLE) -> ReleaseInfo:
+    """读取最新 Release 的元数据，并按渠道选好附件。只查询，不下载任何东西。
 
     API 优先（字段齐全、可程序内下载）；一旦失败，自动降级读 releases.atom，
     保证共享出口 IP 撞上 GitHub 403 时仍能查到版本。两条路都不通才报错。
     """
     try:
-        return _fetch_latest_api(timeout)
+        return _fetch_latest_api(timeout, channel)
     except UpdateError:
-        return _fetch_latest_atom(timeout)
+        return replace(_fetch_latest_atom(timeout), channel=channel)
+
+
+def running_exe() -> Path | None:
+    """打包后返回自身的 exe 路径；源码运行返回 None（按免安装版处理）。"""
+    if not getattr(sys, "frozen", False):
+        return None
+    try:
+        return Path(sys.executable).resolve()
+    except OSError:  # pragma: no cover - 极端情况下取不到自身路径
+        return None
+
+
+def _same_dir(a: Path, b: Path) -> bool:
+    return os.path.normcase(os.path.abspath(str(a))) == os.path.normcase(
+        os.path.abspath(str(b))
+    )
+
+
+def installed_dir() -> Path | None:
+    """从卸载项读安装目录：当前用户优先，其次系统的 64 / 32 位视图。"""
+    if winreg is None:  # pragma: no cover - 非 Windows
+        return None
+    views = (
+        (winreg.HKEY_CURRENT_USER, 0),
+        (winreg.HKEY_LOCAL_MACHINE, getattr(winreg, "KEY_WOW64_64KEY", 0)),
+        (winreg.HKEY_LOCAL_MACHINE, getattr(winreg, "KEY_WOW64_32KEY", 0)),
+    )
+    for root, view in views:
+        try:
+            with winreg.OpenKey(root, UNINSTALL_KEY, 0, winreg.KEY_READ | view) as key:
+                value, _ = winreg.QueryValueEx(key, "InstallLocation")
+        except OSError:
+            continue
+        text = str(value or "").strip()
+        if text:
+            return Path(text)
+    return None
+
+
+def detect_channel() -> str:
+    """判断当前这份程序是怎么装上的，据此决定默认更新渠道。
+
+    判据按可靠性排序：
+      1. 自身 exe 所在目录与卸载项 InstallLocation 一致 → 安装版；
+      2. 正好落在 Setup 的默认目录 %LOCALAPPDATA%\\Programs\\Buddy-atlas
+         （手工删过注册表但程序仍在该目录运行时）→ 安装版；
+      3. 其余情形（含源码运行、解压到任意目录）→ 免安装版。
+
+    只读注册表与自身路径，不联网、不写任何东西。
+    """
+    exe = running_exe()
+    if exe is None:
+        return CHANNEL_PORTABLE
+    folder = exe.parent
+
+    target = installed_dir()
+    if target is not None and _same_dir(target, folder):
+        return CHANNEL_INSTALLER
+
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        default_dir = Path(local) / "Programs" / "Buddy-atlas"
+        if _same_dir(default_dir, folder):
+            return CHANNEL_INSTALLER
+
+    return CHANNEL_PORTABLE
 
 
 def sha256_of(path: Path) -> str:
