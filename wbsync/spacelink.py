@@ -82,6 +82,10 @@ class SpaceIndex:
     # (账号, 目录键) -> 空间 id：复制会话到另一个账号时，优先用它自己名下的空间
     by_uid_path: dict[tuple[str, str], str] = field(default_factory=dict)
     owner: dict[str, str] = field(default_factory=dict)
+    # 空间 id -> 它指向的全部目录（space_folders 的真实目录 + create/primary）。
+    # `Space.path` 只记一个，而真实项目目录常常只出现在 space_folders 里
+    # （create_folder_path 是临时工作区），按源空间换分组时必须看全。
+    paths_by_id: dict[str, list[str]] = field(default_factory=dict)
 
     @property
     def ids(self) -> set[str]:
@@ -126,6 +130,22 @@ def load(conn: sqlite3.Connection) -> SpaceIndex | None:
         raw_path = d.get("create_folder_path") or d.get("primary_folder_path") or ""
         path = rehome.normalize(str(raw_path))
         uid = str(d.get("user_id") or "")
+        raw_paths = [path] if path else []
+        raw_paths.extend(
+            rehome.normalize(fp) for fp in folder_paths.get(sid, []) if str(fp or "").strip()
+        )
+        # 目录归属对「已删空间」也保留：复制时源会话可能还挂在一条已删空间上，
+        # 靠它的目录仍能推断该归到目标账号的哪个分组。
+        out.paths_by_id[sid] = raw_paths
+        # 已删空间只作「目录线索」，绝不当挂载目标：spaces 的存活值是 -1（客户端
+        # 删除时写毫秒数）。留在 by_uid_path 里，重新挂分组就可能挂到死空间上，
+        # 侧栏里看不见 —— 会话「复制过去却消失」的老毛病就是这么来的。
+        dl = d.get("deleted_at")
+        try:
+            if dl is not None and int(dl) > 0:
+                continue
+        except (TypeError, ValueError):
+            pass
         out.spaces.append(Space(id=sid, name=str(d.get("name") or ""), path=path, uid=uid))
         out.owner[sid] = uid
         # 一个空间可以有多个目录键：space_folders 的真实目录 + create + primary，
@@ -145,11 +165,18 @@ def localize(
     cwd: object,
     index: SpaceIndex | None,
     uid: str = "",
+    source_space: object = "",
 ) -> tuple[str | None, str]:
     """把一条会话的空间引用换算成本机可用的值。返回 (新值, 结局)。
 
     `uid` 是这条会话归属的账号：复制会话到另一个账号时，源账号名下的空间
     对目标账号同样算「不存在」，要按目录改挂到目标账号自己名下的空间上。
+
+    `source_space` 是**源会话所属的空间**（仅复制场景传）。会话的 cwd 可能落在
+    自动工作区（`~/WorkBuddy/<时间戳>`，新建任务没选文件夹时的默认落点），
+    而分组却挂在项目空间下；只按 cwd 找目标空间必然落空，副本就会失去分组，
+    客户端随后按目录名补一个时间戳空间 —— 侧栏里多出一个「2026-xx-xx-xx-xx-xx」
+    分组就是这么来的。先按源空间的目录换算，找不到再退回 cwd。
     """
     raw = str(space_id or "").strip()
     if index is None:
@@ -157,6 +184,16 @@ def localize(
         return (raw or None), KEPT
     if raw and raw in index.ids and (not uid or index.owner.get(raw, "") in ("", uid)):
         return raw, KEPT
+    # 源空间目录优先：仅当它指向真实项目目录时才用（自动工作区没有分组意义）。
+    # 一个空间可能同时指多个目录（space_folders + create/primary），逐个试。
+    src = str(source_space or "").strip()
+    if src and uid:
+        for path in index.paths_by_id.get(src, []):
+            if not path or is_auto_workspace(path):
+                continue
+            hit = index.by_uid_path.get((uid, path_key(path)))
+            if hit:
+                return hit, REMAP
     key = path_key(cwd)
     if key:
         if uid:
@@ -173,11 +210,15 @@ def localize(
     return None, CLEAR
 
 
-def localize_row(row: dict, index: SpaceIndex | None, uid: str = "") -> str:
+def localize_row(
+    row: dict, index: SpaceIndex | None, uid: str = "", source_space: object = ""
+) -> str:
     """就地改写一行（只在确实需要改时动它），返回结局。"""
     if index is None or "space_id" not in row:
         return KEPT
-    new, why = localize(row.get("space_id"), row.get("cwd"), index, uid=uid)
+    new, why = localize(
+        row.get("space_id"), row.get("cwd"), index, uid=uid, source_space=source_space
+    )
     if why in (REMAP, CLEAR):
         row["space_id"] = new
     return why

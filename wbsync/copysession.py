@@ -772,10 +772,20 @@ def _insert_row(
     if not out_cols:
         raise RuntimeError("sessions 表没有可用列")
     # 空间引用本机化：复制过来的会话可能指着源账号/源机才有的空间，
-    # 目标账号里挂不上分组就等于复制了个看不见的会话
+    # 目标账号里挂不上分组就等于复制了个看不见的会话。
+    # ★ 同时把**源会话所属空间**传进去：cwd 落在自动工作区（~/WorkBuddy/<时间戳>）
+    #   的会话，分组挂在项目空间上，只按 cwd 找目标空间会落空，副本随即失去分组，
+    #   客户端再按目录名补一个时间戳空间 —— 侧栏里多出「2026-xx-xx-...」分组。
     if "space_id" in out_cols:
         row = dict(zip(out_cols, out_vals))
-        spacelink.localize_row(row, spacelink.load(conn), target_uid)
+        src_space = ""
+        if "space_id" in cols:
+            i = cols.index("space_id")
+            if i < len(values):
+                src_space = str(values[i] or "")
+        spacelink.localize_row(
+            row, spacelink.load(conn), target_uid, source_space=src_space
+        )
         out_vals = [row[c] for c in out_cols]
     marks = ", ".join("?" for _ in out_cols)
     conn.execute(

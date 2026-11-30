@@ -49,6 +49,7 @@ _tools/
 # 不属于公开产物，按内部工具口径不入库。
 fix_space_refs.py
 fix_duplicates.py
+fix_auto_space.py
 run_fix_duplicates.bat
 run_fix_space.bat
 
