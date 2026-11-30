@@ -5,7 +5,8 @@
 ;   1. 默认按“当前用户”安装到 %LOCALAPPDATA%\Programs\Buddy-atlas，不需要管理员权限；
 ;      需要全机安装时用 /DPERMACHINE 另编一份（Program Files + UAC）。
 ;   2. 二次安装自动扫描：HKCU 卸载项 → HKLM 卸载项（64/32 位视图）→ 默认安装目录。
-;      命中“当前用户”安装则沿用原目录并跳过目录选择页；命中“系统级”安装只提示不覆盖。
+;      命中“当前用户”安装则把原目录预填到目录页（仍可改成别的路径）；换目录安装时
+;      清掉旧目录里的程序文件，避免两份并存、旧卸载器误删新装。命中“系统级”安装只提示不覆盖。
 ;   3. 完成页“在桌面上创建快捷方式”默认勾选；静默安装（/S）等价于勾选，可用 /NOICONS 关闭。
 ;   4. 卸载只删程序文件、快捷方式与注册表项，不碰 %USERPROFILE%\.workbuddy。
 ;
@@ -80,6 +81,7 @@ VIAddVersionKey /LANG=2052 "LegalCopyright" "MIT License"
 ; ---------- 全局状态 ----------
 Var /GLOBAL IsUpgrade          ; 1 = 命中当前用户已有安装
 Var /GLOBAL ExplicitDir        ; 1 = 命令行显式指定了 /D=安装目录
+Var /GLOBAL OrigDir            ; 升级场景下原有安装目录（用于判断用户是否换了路径）
 Var /GLOBAL UserDir            ; 进入 .onInit 时的 $INSTDIR（默认目录或 /D 值）
 Var /GLOBAL DetectedScope      ; "" / "user" / "machine"
 Var /GLOBAL DetectedPath
@@ -96,8 +98,9 @@ Var /GLOBAL DialogText
 
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_LICENSE "..\LICENSE"
-!define MUI_PAGE_CUSTOMFUNCTION_PRE DirectoryPagePre
+!define MUI_DIRECTORYPAGE_TEXT_TOP "${APP_NAME} 默认装在当前用户目录，不需要管理员权限。已有安装时这里预填原位置，想换地方直接改下面的路径（请选当前用户可写的目录，比如 D 盘下自建的文件夹）。"
 !insertmacro MUI_PAGE_DIRECTORY
+!define MUI_PAGE_CUSTOMFUNCTION_PRE InstFilesPagePre
 !insertmacro MUI_PAGE_INSTFILES
 
 !define MUI_FINISHPAGE_TITLE "安装完成"
@@ -157,9 +160,36 @@ Function DetectPrevious
   ${EndIf}
 FunctionEnd
 
-Function DirectoryPagePre
+; 安装开始前关掉占用中的副本。放在这里而不是 .onInit：目录页可能改了 $INSTDIR，
+; 只有到了安装页才拿得到最终路径；升级换目录时旧目录里的那份也要一并关闭。
+Function InstFilesPagePre
+  StrCpy $R0 "$INSTDIR"
+  Call CloseRunningAt
   ${If} $IsUpgrade == "1"
-    Abort
+  ${AndIf} $OrigDir != ""
+  ${AndIf} $OrigDir != $INSTDIR
+    StrCpy $R0 "$OrigDir"
+    Call CloseRunningAt
+  ${EndIf}
+FunctionEnd
+
+; 入参：$R0 = 要检查的目录。目录里没有主程序就直接返回。
+Function CloseRunningAt
+  ${IfNot} ${FileExists} "$R0\${APP_EXE}"
+    Return
+  ${EndIf}
+  ClearErrors
+  FileOpen $0 "$R0\${APP_EXE}" a
+  ${If} ${Errors}
+    ${IfNot} ${Silent}
+      MessageBox MB_YESNO|MB_ICONEXCLAMATION "${APP_NAME} 正在运行（$R0），安装前需要先关闭它。$\r$\n$\r$\n是否立即关闭并继续安装？" IDYES +2
+      Abort
+    ${EndIf}
+    nsExec::Exec 'taskkill /F /IM "${APP_EXE}"'
+    Pop $0
+    Sleep 1200
+  ${Else}
+    FileClose $0
   ${EndIf}
 FunctionEnd
 
@@ -170,6 +200,7 @@ Function .onInit
   StrCpy $DetectedPath ""
   StrCpy $DetectedVersion ""
   StrCpy $WantDesktopIcon "0"
+  StrCpy $OrigDir ""
   StrCpy $UserDir "$INSTDIR"
 
   ; 命令行显式指定了 /D=... 时按全新安装处理，不去覆盖用户的目录选择
@@ -200,14 +231,15 @@ Function .onInit
     ${If} $DetectedScope == "user"
       StrCpy $IsUpgrade "1"
       StrCpy $INSTDIR $DetectedPath
+      StrCpy $OrigDir $DetectedPath
       ${IfNot} ${Silent}
         ${VersionCompare} "$DetectedVersion" "${APP_VERSION}" $R0
         ${If} $R0 == "0"
-          StrCpy $DialogText "检测到本机已安装 ${APP_NAME} $DetectedVersion。$\r$\n$\r$\n本次为同版本覆盖安装（修复），安装位置沿用：$\r$\n$DetectedPath$\r$\n$\r$\n用户配置与会话数据不受影响，是否继续？"
+          StrCpy $DialogText "检测到本机已安装 ${APP_NAME} $DetectedVersion。$\r$\n$\r$\n本次为同版本覆盖安装（修复），下一页预填的安装位置是：$\r$\n$DetectedPath$\r$\n$\r$\n想换地方可以在下一页改路径。用户配置与会话数据不受影响，是否继续？"
         ${ElseIf} $R0 == "1"
-          StrCpy $DialogText "检测到本机已安装更高版本 ${APP_NAME} $DetectedVersion。$\r$\n$\r$\n继续将以 ${APP_VERSION} 覆盖该安装，安装位置沿用：$\r$\n$DetectedPath$\r$\n$\r$\n是否继续？"
+          StrCpy $DialogText "检测到本机已安装更高版本 ${APP_NAME} $DetectedVersion。$\r$\n$\r$\n继续将以 ${APP_VERSION} 覆盖该安装，下一页预填的安装位置是：$\r$\n$DetectedPath$\r$\n$\r$\n想换地方可以在下一页改路径。是否继续？"
         ${Else}
-          StrCpy $DialogText "检测到本机已安装旧版本 ${APP_NAME} $DetectedVersion。$\r$\n$\r$\n本次将升级到 ${APP_VERSION}，安装位置沿用原目录：$\r$\n$DetectedPath$\r$\n$\r$\n用户配置与会话数据将保留，是否继续？"
+          StrCpy $DialogText "检测到本机已安装旧版本 ${APP_NAME} $DetectedVersion。$\r$\n$\r$\n本次将升级到 ${APP_VERSION}，下一页预填的安装位置是：$\r$\n$DetectedPath$\r$\n$\r$\n想换地方可以在下一页改路径，旧位置里的程序文件会被清掉。用户配置与会话数据将保留，是否继续？"
         ${EndIf}
         MessageBox MB_YESNO|MB_ICONQUESTION "$DialogText" IDYES +2
         Abort
@@ -227,23 +259,7 @@ Function .onInit
       ${EndIf}
     ${EndIf}
   ${EndIf}
-
-  ; 运行中则先关闭，否则 exe 被占用无法覆盖
-  ${If} ${FileExists} "$INSTDIR\${APP_EXE}"
-    ClearErrors
-    FileOpen $0 "$INSTDIR\${APP_EXE}" a
-    ${If} ${Errors}
-      ${IfNot} ${Silent}
-        MessageBox MB_YESNO|MB_ICONEXCLAMATION "${APP_NAME} 正在运行，安装前需要先关闭它。$\r$\n$\r$\n是否立即关闭并继续安装？" IDYES +2
-        Abort
-      ${EndIf}
-      nsExec::Exec 'taskkill /F /IM "${APP_EXE}"'
-      Pop $0
-      Sleep 1200
-    ${Else}
-      FileClose $0
-    ${EndIf}
-  ${EndIf}
+  ; 占用检查放在 InstFilesPagePre —— 目录页之后才拿得到最终 $INSTDIR
 FunctionEnd
 
 Function CreateDesktopShortcut
@@ -260,6 +276,17 @@ Section "Buddy-atlas 程序" SecMain
   SetOverwrite on
   File "${PAYLOAD_EXE}"
   WriteUninstaller "$INSTDIR\uninstall.exe"
+
+  ; 升级时换了目录：把旧位置的主程序与旧卸载器删掉，避免两份并存。
+  ; 旧卸载器的 $INSTDIR 是编译期默认目录，留着会被误点、删错地方；目录非空则保留不删。
+  ${If} $IsUpgrade == "1"
+  ${AndIf} $OrigDir != ""
+  ${AndIf} $OrigDir != $INSTDIR
+    DetailPrint "安装位置已更改，清理旧目录：$OrigDir"
+    Delete "$OrigDir\${APP_EXE}"
+    Delete "$OrigDir\uninstall.exe"
+    RMDir "$OrigDir"
+  ${EndIf}
 
   ; 开始菜单
   CreateDirectory "$SMPROGRAMS\${APP_NAME}"
@@ -293,8 +320,15 @@ SectionEnd
 ; 卸载
 ; ============================================================
 Function un.onInit
+  ; 卸载器内嵌的 $INSTDIR 是编译期默认目录；装到别处时必须以注册表登记的位置为准，
+  ; 否则会去删默认目录、删不掉自己。
+  ReadRegStr $0 ${REG_ROOT} "${UNINST_KEY}" "InstallLocation"
+  ${If} $0 != ""
+    StrCpy $INSTDIR $0
+  ${EndIf}
+
   ${IfNot} ${Silent}
-    MessageBox MB_YESNO|MB_ICONQUESTION "确定卸载 ${APP_NAME}？$\r$\n$\r$\n仅删除程序文件、快捷方式与注册表项；$\r$\n用户配置与会话数据（%USERPROFILE%\.workbuddy）不会删除。" IDYES +2
+    MessageBox MB_YESNO|MB_ICONQUESTION "确定卸载 ${APP_NAME}？$\r$\n$\r$\n安装位置：$INSTDIR$\r$\n$\r$\n仅删除程序文件、快捷方式与注册表项；$\r$\n用户配置与会话数据（%USERPROFILE%\.workbuddy）不会删除。" IDYES +2
     Abort
   ${EndIf}
 FunctionEnd
