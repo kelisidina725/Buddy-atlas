@@ -214,6 +214,7 @@ _LABEL_TEXT = {
     "space-new": "新空间导入备份",
     "auth": "授权文件备份",
     "copy": "会话复制备份",
+    "delete-sync": "删除同步备份",
     "align": "对齐备份",
     "memory": "记忆合并备份",
     "memory-pack": "记忆打包备份",

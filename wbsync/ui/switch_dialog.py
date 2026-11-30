@@ -18,6 +18,14 @@
 在目标账号里造出一批新会话（正文按新 id 落盘），有人只想换身份、不想多一份，
 所以给一个明确的勾选项，默认开、可关。
 
+## 为什么还有一个「同步删除状态」、且默认关闭
+
+复制会话是「一条对话两个账号各一份」，删除只作用于被删的那一份。用户在 A 删掉
+若干会话后，B 里那些副本仍然存活，下次切回 A 就被当成「源独有」复制回来 ——
+这正是「删过的会话又出现」的来源。打开这个开关，切换时会把族内已删除的副本
+一起软删，并让复制阶段跳过它们，各账号的存留因此一致。
+默认**关闭**：它会改动其他账号里既有的会话，不该在用户没同意时发生；勾一次即记住。
+
 ## 为什么有「补齐人格文件」而没有「同步设置项」
 
 人格文件按 `user-<uid>-personal` 分账号存放，切到新 uid 后目标账号读自己的目录，
@@ -48,7 +56,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import accounts as accounts_mod
-from .. import copysession, memorymerge, spaces as spaces_mod, switch as switch_mod, vault
+from .. import copysession, deletionsync, memorymerge, spaces as spaces_mod, switch as switch_mod, uistate, vault
 from . import icons, theme
 
 _STEPS = ("目标与来源", "迁移内容", "确认")
@@ -107,6 +115,7 @@ class SwitchAccountDialog(QDialog):
         self._preselect = preselect_uid or ""
         self._store = vault.Vault.load(base)
         self._plan: copysession.CopyPlan | None = None
+        self._deletion_plan: deletionsync.DeletionPlan | None = None
         self._target_uid = ""
         self._persona_available = False
         self._persona_init = False
@@ -418,6 +427,23 @@ class SwitchAccountDialog(QDialog):
         row.addWidget(self.lbl_copy_count)
         v.addLayout(row)
 
+        self.chk_delete_sync = QCheckBox("同步删除状态（各账号会话存留一致）")
+        self.chk_delete_sync.setStyleSheet("font-size:13px;")
+        self.chk_delete_sync.setToolTip(
+            "一段对话在多个账号里各有一份副本。任一份被删除后，其余副本在切换时\n"
+            "一并标记为删除（软删除，正文保留，可恢复），并跳过复制，避免删了又出现。\n"
+            "只作用于本地会话；云端会话跳过并提示。默认关闭，勾选后记住。"
+        )
+        # 偏好里存的是「上次怎么选的」；默认关闭，避免升级后第一次切换就改动别的账号
+        self.chk_delete_sync.setChecked(uistate.load_switch_sync_delete(self._base))
+        self.chk_delete_sync.toggled.connect(self._on_delete_toggled)
+        v.addWidget(self.chk_delete_sync)
+        self.lbl_delete_note = QLabel()
+        self.lbl_delete_note.setWordWrap(True)
+        self.lbl_delete_note.setStyleSheet(f"color:{theme.TEXT_SECONDARY};font-size:12px;")
+        self.lbl_delete_note.setContentsMargins(22, 0, 0, 0)
+        v.addWidget(self.lbl_delete_note)
+
         self.chk_memory = QCheckBox("合并长期记忆")
         self.chk_memory.setStyleSheet("font-size:13px;")
         self.chk_memory.setToolTip(
@@ -501,6 +527,8 @@ class SwitchAccountDialog(QDialog):
             target_uid=self._target_uid,
             source_uid=self._current_uid,
             base=self._base,
+            # 与执行口径一致：开关打开时，已在本机删除过的会话不再出现在可复制项里
+            skip_deleted_family=self.chk_delete_sync.isChecked(),
         )
         self._plan = plan
         self._fill_sessions(plan, keep if reselect else None)
@@ -508,10 +536,16 @@ class SwitchAccountDialog(QDialog):
             f"源账号共 {len(plan.items)} 条会话，其中 {len(plan.copyable)} 条可复制"
             + (f"，{len(plan.same_content)} 条已有相同内容" if plan.same_content else "")
             + (f"，{len(plan.duplicates)} 条之前已复制过" if plan.duplicates else "")
+            + (
+                f"，{plan.deleted_family_skipped} 条已删除不再复制"
+                if plan.deleted_family_skipped
+                else ""
+            )
             + (f"，{len(plan.blocked)} 条不可复制" if plan.blocked else "")
             + "。"
         )
         self._refresh_copy_count()
+        self._refresh_delete_note()
         self._refresh_persona_note()
         self._refresh_memory_note()
 
@@ -712,6 +746,25 @@ class SwitchAccountDialog(QDialog):
         self.lbl_copy_count.setText(text)
         self._sync_next_enabled()
 
+    def _refresh_delete_note(self) -> None:
+        """勾选状态 -> 预览「会软删多少条」。只读，不写任何东西。
+
+        预览口径与执行口径同源（同一个 `plan_sync`）：这里报 7 条，执行时就不会
+        变成 9 条。云端会话不计入删除数，单独说明去处。
+        """
+        if not self.chk_delete_sync.isChecked():
+            self._deletion_plan = None
+            self.lbl_delete_note.setText(
+                "关闭：切换只复制会话，不改动任何账号的删除标记。"
+            )
+            return
+        plan = deletionsync.plan_sync(self._base)
+        self._deletion_plan = plan
+        text = plan.summary()
+        if plan.cloud_count:
+            text += "；云端会话请在客户端里删除并等云端同步"
+        self.lbl_delete_note.setText(text + "。")
+
     def _refresh_memory_note(self) -> None:
         self._memory_available = bool(memorymerge.available(self._base))
         if not self._memory_available:
@@ -800,6 +853,21 @@ class SwitchAccountDialog(QDialog):
     def _on_copy_toggled(self, _checked: bool) -> None:
         self._refresh_copy_count()
 
+    def _on_delete_toggled(self, _checked: bool) -> None:
+        """勾选删除同步会改变「哪些会话可复制」，所以要把计划重算一遍。
+
+        只刷新说明文字是不够的：已删除的会话必须从可勾选列表里消失，否则用户
+        勾了它、确认页也写了会复制，执行时却被 `copy_items` 拦掉 —— 那是
+        「说一套做一套」。重算要读正文指纹，慢，所以给等待光标。
+        """
+        self._refresh_delete_note()
+        if self._step == 1 and self._target_uid:
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try:
+                self._recompute_plan()
+            finally:
+                QApplication.restoreOverrideCursor()
+
     def _check_all(self, checked: bool) -> None:
         state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
         self._tree_guard = True
@@ -868,6 +936,16 @@ class SwitchAccountDialog(QDialog):
         else:
             lines.append("· 不复制会话")
 
+        if self.sync_delete and self._deletion_plan is not None and self._deletion_plan.count:
+            lines.append(
+                f"· 把 {self._deletion_plan.count} 条已删除会话同步软删除到其他账号"
+                "（正文保留，可恢复）"
+            )
+        elif self.sync_delete:
+            lines.append("· 不同步删除状态（各账号的存留已经一致）")
+        else:
+            lines.append("· 不同步删除状态")
+
         if self.chk_memory.isChecked() and self._memory_available:
             lines.append("· 合并长期记忆（只补目标没有的小节与条目）")
         else:
@@ -902,6 +980,8 @@ class SwitchAccountDialog(QDialog):
         if self._step < len(_STEPS) - 1:
             self._goto(self._step + 1)
             return
+        # 只在真正开始切换时记住这次的选择：中途取消不应该改掉偏好
+        uistate.save_switch_sync_delete(self.sync_delete, self._base)
         self.accept()
 
     def checked_cids(self) -> list[str]:
@@ -930,6 +1010,11 @@ class SwitchAccountDialog(QDialog):
     @property
     def do_memory(self) -> bool:
         return self.chk_memory.isChecked() and self._memory_available
+
+    @property
+    def sync_delete(self) -> bool:
+        """是否把各账号的删除标记同步成一致。"""
+        return self.chk_delete_sync.isChecked()
 
     def copy_cids(self) -> list[str] | None:
         """None = 不复制；列表（可能为空）= 复制勾选的这些。"""

@@ -19,11 +19,12 @@
     2. 备份认证文件  → 失败**中止**：这是唯一能把登录态退回原状的东西
     3. 关闭客户端    → 失败**中止**：认证文件是客户端启动时读、运行中也可能回写，
                         热写会让两边打架，结果不可预测
-    4. 复制会话      → 有硬失败**中止**：数据没搬成却切了身份，用户会以为"什么都没有"
-    5. 补齐人格      → 失败只警告：只补目标账号缺失的文件，已存在的一概不动
-    6. 合并记忆      → 失败只警告：记忆是锦上添花，不该阻断身份切换
-    7. 写认证文件    → 失败则回滚（把备份写回去）并重启，用户还是原来的账号
-    8. 拉起客户端    → 失败只报告：身份已经切好了，只是没自动开
+    4. 同步删除状态  → 可选，失败只警告：族内一致性是锦上添花，不该阻断切换
+    5. 复制会话      → 有硬失败**中止**：数据没搬成却切了身份，用户会以为"什么都没有"
+    6. 补齐人格      → 失败只警告：只补目标账号缺失的文件，已存在的一概不动
+    7. 合并记忆      → 失败只警告：记忆是锦上添花，不该阻断身份切换
+    8. 写认证文件    → 失败则回滚（把备份写回去）并重启，用户还是原来的账号
+    9. 拉起客户端    → 失败只报告：身份已经切好了，只是没自动开
 
 ## 为什么人格文件要单列一步（而设置项不用）
 
@@ -50,7 +51,17 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import accounts, align, authfile, closeflow, config_items, copysession, memorymerge, vault
+from . import (
+    accounts,
+    align,
+    authfile,
+    closeflow,
+    config_items,
+    copysession,
+    deletionsync,
+    memorymerge,
+    vault,
+)
 
 
 @dataclass
@@ -156,6 +167,9 @@ class SwitchPlan:
     persona_conflict: list[str] = field(default_factory=list)  # 目标已有且不同，不覆盖
     do_memory: bool = False
     memory_preview: memorymerge.MergeReport | None = None
+    # 是否把各账号的删除标记同步成一致（族内任一份删除 → 其余副本一起软删）
+    sync_delete: bool = False
+    deletion_plan: deletionsync.DeletionPlan | None = None
     # 阻止执行的原因（空串 = 可以执行）
     block_reason: str = ""
     warnings: list[str] = field(default_factory=list)
@@ -172,6 +186,11 @@ class SwitchPlan:
     def steps(self) -> list[str]:
         """给确认页用的人话步骤列表。"""
         out = [f"关闭 WorkBuddy（当前登录：{self.current_name or '未识别'}）"]
+        if self.sync_delete and self.deletion_plan is not None and self.deletion_plan.count:
+            out.append(
+                f"同步软删除 {self.deletion_plan.count} 条已删除会话"
+                f"（{self.deletion_plan.families} 个会话族，各账号存留一致）"
+            )
         if self.copy_plan is not None and self.copy_plan.copyable:
             out.append(f"复制 {len(self.copy_plan.copyable)} 条会话到「{self.target_name}」")
         if self.do_persona and self.persona_add:
@@ -194,6 +213,7 @@ class SwitchReport:
     auth_backup: Path | None = None
     auth_written: bool = False
     copy_report: copysession.CopyReport | None = None
+    deletion_report: deletionsync.DeletionReport | None = None
     persona_report: PersonaReport | None = None
     memory_report: memorymerge.MergeReport | None = None
     restarted: bool = False
@@ -206,6 +226,8 @@ class SwitchReport:
         parts = [f"已切换到「{self.target_name}」"]
         if self.copy_report is not None and self.copy_report.copied:
             parts.append(f"复制 {len(self.copy_report.copied)} 条会话")
+        if self.deletion_report is not None and self.deletion_report.marked:
+            parts.append(f"同步删除 {self.deletion_report.marked} 条会话")
         if self.persona_report is not None and self.persona_report.changed:
             parts.append(f"补齐 {len(self.persona_report.added)} 个人格文件")
         if self.memory_report is not None and self.memory_report.changed:
@@ -223,14 +245,20 @@ def plan_switch(
     base: str | Path | None = None,
     restart: bool = True,
     copy_all: bool = False,
+    sync_delete: bool = False,
 ) -> SwitchPlan:
     """算出一份切换计划。**只读**（人格与记忆合并只做 dry-run 预览）。
 
     `copy_cids` 非空 = 复制这些会话；`copy_all=True` = 复制源账号全部会话；
-    两者都不给 = 不复制。
+    两者都不给 = 不复制。`sync_delete=True` = 同时把族内已删除的副本一起软删，
+    并让复制阶段跳过这些会话（否则删除会在下次切换时被带回来）。
     """
     plan = SwitchPlan(
-        target_uid=target_uid, restart=restart, do_persona=do_persona, do_memory=do_memory
+        target_uid=target_uid,
+        restart=restart,
+        do_persona=do_persona,
+        do_memory=do_memory,
+        sync_delete=sync_delete,
     )
     labels = accounts.AccountLabels.load(base)
     plan.target_name = labels.label(target_uid) if target_uid else ""
@@ -262,10 +290,16 @@ def plan_switch(
             source_uid=plan.current_uid,
             cids=None if copy_all else copy_cids,
             base=base,
+            # 删除同步打开时，复制阶段必须绕开已删除的族，否则删了又回来
+            skip_deleted_family=sync_delete,
         )
         plan.warnings.extend(plan.copy_plan.warnings)
         if plan.copy_plan.same_account:
             plan.copy_plan = None
+
+    if sync_delete:
+        plan.deletion_plan = deletionsync.plan_sync(base)
+        plan.warnings.extend(plan.deletion_plan.warnings)
 
     if do_persona:
         plan.persona_add, plan.persona_conflict = preview_persona(
@@ -307,8 +341,17 @@ def execute_switch(
     # 卡在了哪一件。步数按这份计划实际会做的事算，不写死 —— 不复制会话时
     # 报「3/7」而实际只有 6 步，比不报还糟。
     # 步数 = 固定四步（采集凭据 / 备份认证 / 关客户端 / 写身份）+ 可选四步
+    #
+    # 删除同步的计划在 `plan_switch` 里已经算好；这里再兜一次「执行时才拿到计划」
+    # 的情形，让步数与实际 `say()` 的次数始终对得上。
+    deletion_plan = plan.deletion_plan
+    if plan.sync_delete and deletion_plan is None:
+        deletion_plan = deletionsync.plan_sync(base)
+    do_delete_sync = bool(plan.sync_delete and deletion_plan is not None and deletion_plan.count)
+
     total = 4 + (1 if plan.restart else 0)
     total += 1 if (plan.copy_plan is not None and plan.copy_plan.copyable) else 0
+    total += 1 if do_delete_sync else 0
     total += 1 if (plan.do_persona and plan.persona_add) else 0
     total += 1 if plan.do_memory else 0
     step_no = 0
@@ -361,7 +404,20 @@ def execute_switch(
         return report
 
     try:
-        # ---- 4. 复制会话（有硬失败就中止，别让用户切过去发现"什么都没有"）
+        # ---- 4. 同步删除状态（族内一致性；失败只警告）
+        if do_delete_sync and deletion_plan is not None:
+            say(f"同步 {deletion_plan.count} 条已删除会话…")
+            try:
+                report.deletion_report = deletionsync.execute_sync(deletion_plan, base=base)
+                report.warnings.extend(report.deletion_report.warnings)
+                if not report.deletion_report.ok:
+                    report.warnings.append(
+                        f"删除同步未完成（已继续切换）：{report.deletion_report.error}"
+                    )
+            except (OSError, RuntimeError) as exc:
+                report.warnings.append(f"删除同步失败（已跳过）：{exc}")
+
+        # ---- 5. 复制会话（有硬失败就中止，别让用户切过去发现"什么都没有"）
         to_copy = copysession.copy_items(plan.copy_plan) if plan.copy_plan else []
         if to_copy:
             say(f"复制 {len(to_copy)} 条会话…")
@@ -385,7 +441,7 @@ def execute_switch(
             if not report.copy_report.copied and plan.copy_plan.copyable:
                 report.warnings.append("没有会话被实际复制，其余步骤照常执行")
 
-        # ---- 5. 补齐人格文件（只补缺失，失败只警告）
+        # ---- 6. 补齐人格文件（只补缺失，失败只警告）
         if plan.do_persona and plan.persona_add:
             say(f"补齐 {len(plan.persona_add)} 个人格文件…")
             try:
@@ -396,7 +452,7 @@ def execute_switch(
             except (OSError, ValueError) as exc:
                 report.warnings.append(f"人格文件补齐失败（已跳过）：{exc}")
 
-        # ---- 6. 合并长期记忆（失败只警告）
+        # ---- 7. 合并长期记忆（失败只警告）
         if plan.do_memory:
             say("合并长期记忆…")
             try:
@@ -407,7 +463,7 @@ def execute_switch(
             except (OSError, ValueError) as exc:
                 report.warnings.append(f"记忆合并失败（已跳过）：{exc}")
 
-        # ---- 7. 写认证文件
+        # ---- 8. 写认证文件
         say("写入登录身份…")
         existing = authfile.read_root(base)
         doc = authfile.build_document(
@@ -427,7 +483,7 @@ def execute_switch(
         except OSError:
             pass
     finally:
-        # ---- 8. 无论成败都尝试拉起客户端：用户不能因为我们出错而失去客户端
+        # ---- 9. 无论成败都尝试拉起客户端：用户不能因为我们出错而失去客户端
         if plan.restart:
             say("重新启动 WorkBuddy…")
             report.restarted = closeflow.restart(outcome.exe_path)

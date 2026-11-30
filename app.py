@@ -173,6 +173,7 @@ def _run_selftest() -> int:
         # 全部**只读探测** —— 自检绝不能改登录态，那是最不能碰的东西
         from wbsync import authfile as _authfile
         from wbsync import copysession as _copysession
+        from wbsync import deletionsync as _deletionsync
         from wbsync import memorymerge as _memorymerge
         from wbsync import switch as _switch
         from wbsync import vault as _vault
@@ -180,6 +181,7 @@ def _run_selftest() -> int:
         lines.append(_authfile.selftest_line())
         lines.append(_vault.selftest_line())
         lines.append(_copysession.selftest_line())
+        lines.append(_deletionsync.selftest_line())
         lines.append(_memorymerge.selftest_line())
         lines.append(_switch.selftest_line())
 

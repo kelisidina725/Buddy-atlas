@@ -142,6 +142,9 @@ class CopyPlan:
     # 计划范围是不是「用户逐条指定的」。True 时连重复项也照做 —— 勾了就是要复制；
     # False（= 全部会话）时自动跳过目标账号已有的同内容会话。
     explicit_items: bool = False
+    # 因族内已有会话被删除而跳过的条数（`skip_deleted_family=True` 时统计）。
+    # 不写进 warnings：它每次切换都会出现，只该在界面上说明，不该触发二次确认。
+    deleted_family_skipped: int = 0
 
     @property
     def copyable(self) -> list[CopyItem]:
@@ -178,6 +181,8 @@ class CopyPlan:
             parts.append(f"已复制过 {len(self.duplicates)} 条")
         if self.same_content:
             parts.append(f"已有相同内容 {len(self.same_content)} 条")
+        if self.deleted_family_skipped:
+            parts.append(f"已删除 {self.deleted_family_skipped} 条不再复制")
         if self.blocked:
             parts.append(f"不可复制 {len(self.blocked)} 条")
         if self.body_bytes:
@@ -577,11 +582,16 @@ def plan_copy(
     cids: list[str] | None = None,
     base: str | os.PathLike[str] | None = None,
     include_deleted: bool = False,
+    skip_deleted_family: bool = False,
 ) -> CopyPlan:
     """算出一份复制计划。**只读**。
 
     `cids` 为空 = 源账号全部未删除会话。`source_uid` 为空时自动取当前登录账号
     （认证文件优先，其次骨架快照 —— 与 accounts.detect_primary_uid 同判据）。
+
+    `skip_deleted_family=True` 时，族内（按账本血统）已有本地会话被删除的条目
+    一律标为不可复制。这是「删除后又被切换带回」的直接堵口：用户在某账号删掉
+    一条对话，另一账号里的副本再被当成本次的新增复制回来，等于删除无效。
     """
     plan = CopyPlan(db_path=paths.workbuddy_db_path(base))
     plan.edge_db_path = paths.edge_sync_db_path(base)
@@ -608,6 +618,7 @@ def plan_copy(
     plan.explicit_items = bool(wanted)
     bodies = _bodies_index(base)
     ledger = load_ledger(base)
+    produced = lineage(ledger)
 
     with dbcopy.readonly_db_copy(plan.db_path) as conn:
         rows = _read_rows(conn, source_uid)
@@ -615,6 +626,22 @@ def plan_copy(
         # 目标账号的行也要拿来判重：账本只认本工具复制过的副本，客户端自身 /
         # 换机搬运造出来的同内容副本账本里一条都没有。
         target_rows = _read_rows(conn, target_uid)
+        # 已删除会话的家族根：用来拦住「删了又被复制回来」。
+        # 只认本地会话的删除标记 —— 云端行的 deleted_at 常为 -1（客户端形态），
+        # 拿它当删除意图会把仍有正文的本地副本一起判死。
+        dead_roots: set[str] = set()
+        if skip_deleted_family:
+            try:
+                dead_rows = conn.execute(
+                    'SELECT id, transport FROM "sessions" WHERE deleted_at IS NOT NULL'
+                ).fetchall()
+            except sqlite3.Error:
+                dead_rows = []
+            dead_roots = {
+                canonical_cid(str(r[0]), produced)
+                for r in dead_rows
+                if str(r[1] or "").lower() != "cloud"
+            }
 
     for row in rows:
         cid = str(row.get("id") or "")
@@ -667,6 +694,14 @@ def plan_copy(
         plan.items.append(item)
 
     _mark_target_duplicates(plan, ledger, bodies, target_rows)
+
+    if dead_roots:
+        for item in plan.items:
+            if item.block_reason:
+                continue
+            if canonical_cid(item.cid, produced) in dead_roots:
+                item.block_reason = "同一段对话已在本机删除过，不再复制"
+                plan.deleted_family_skipped += 1
 
     if wanted:
         missing = wanted - {i.cid for i in plan.items}

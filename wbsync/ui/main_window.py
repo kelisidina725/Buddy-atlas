@@ -1495,6 +1495,7 @@ class MainWindow(QMainWindow):
                 copy_cids=dlg.copy_cids(),
                 do_persona=dlg.do_persona,
                 do_memory=dlg.do_memory,
+                sync_delete=dlg.sync_delete,
             )
         finally:
             self.overlay.stop()

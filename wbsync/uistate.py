@@ -116,6 +116,24 @@ def save_share_data(on: bool, base: str | os.PathLike[str] | None = None) -> Non
     _update({"share_data": bool(on)}, base)
 
 
+# ---------------------------------------------------------------- 切换账号：删除同步
+# 复制会话让一段对话在两个账号里各有一份；删除只作用于被删的那一份，另一份仍在。
+# 于是切回去时它会被当成「源账号独有」再复制回来 —— 删过的会话又出现了。
+# 这个开关记录的是「切换时要不要把删除标记同步给族内其他副本」。
+#
+# 默认关闭：升级后第一次切换不该静默改动历史删除状态。用户勾一次之后就记住。
+
+
+def load_switch_sync_delete(base: str | os.PathLike[str] | None = None) -> bool:
+    """读回「切换账号时同步删除状态」。键缺失/类型不对一律当关闭。"""
+    return bool(_read_all(base).get("switch_sync_delete", False))
+
+
+def save_switch_sync_delete(on: bool, base: str | os.PathLike[str] | None = None) -> None:
+    """只改 switch_sync_delete 这一个键，其余偏好原样保留。"""
+    _update({"switch_sync_delete": bool(on)}, base)
+
+
 # ---------------------------------------------------------------- 隐藏的会话
 # 「清除已删除」对 `transport=cloud` 的会话是无效的：删掉本地行等于抹掉客户端
 # 告诉云端「这条我删了」的唯一信号，客户端重启后对账会把会话重新下发
