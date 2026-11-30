@@ -702,7 +702,14 @@ class SwitchAccountDialog(QDialog):
     def _refresh_copy_count(self) -> None:
         picked = self.checked_cids()
         total = len(self._plan.copyable) if self._plan else 0
-        self.lbl_copy_count.setText(f"已勾选 {len(picked)} / {total} 条")
+        text = f"已勾选 {len(picked)} / {total} 条"
+        # 勾上的里面已有相同内容的那些，执行时会被 `copy_items` 过滤掉；
+        # 计数不写明白，用户会以为确认页说复制 14 条就真复制 14 条。
+        same = {i.cid for i in (self._plan.same_content if self._plan else [])}
+        extra = sum(1 for c in picked if c in same)
+        if extra:
+            text += f"（其中 {extra} 条已有相同内容，执行时跳过）"
+        self.lbl_copy_count.setText(text)
         self._sync_next_enabled()
 
     def _refresh_memory_note(self) -> None:
@@ -845,13 +852,19 @@ class SwitchAccountDialog(QDialog):
 
         if self.chk_copy.isChecked():
             picked = self.checked_cids()
+            same = {i.cid for i in (self._plan.same_content if self._plan else [])}
+            effective = [c for c in picked if c not in same]
             skipped = len(self._plan.duplicates) if self._plan else 0
-            if picked:
-                lines.append(f"· 把 {len(picked)} 条会话复制到目标账号（新 id，原账号不动）")
+            if effective:
+                lines.append(f"· 把 {len(effective)} 条会话复制到目标账号（新 id，原账号不动）")
             else:
                 lines.append("· 不复制任何会话（目标账号的会话列表保持原样）")
             if skipped:
                 lines.append(f"· {skipped} 条之前已复制过，本次跳过")
+            if len(picked) > len(effective):
+                lines.append(
+                    f"· {len(picked) - len(effective)} 条目标账号里已有相同内容，本次跳过"
+                )
         else:
             lines.append("· 不复制会话")
 

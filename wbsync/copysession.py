@@ -800,14 +800,15 @@ def _register_edge(conn: sqlite3.Connection, new_cid: str, target_uid: str) -> b
 
 
 def copy_items(plan: CopyPlan) -> list[CopyItem]:
-    """真正要复制的项。
+    """真正要复制的项：目标账号里已有同内容的会话一律不复制。
 
-    「复制全部会话」这类自动范围里，目标账号已有同内容的那条直接跳过 —— 否则每切
-    一次账号就多一份同名同内容的副本，也就是用户看到的「会话重复」。
-    用户逐条勾选的计划（`explicit_items`）不拦：勾了就是要复制，是他的决定。
+    ★ 为什么连「逐条勾选」也要拦（2026-11-30 实测）：切换账号对话框的
+      `copy_cids()` 永远把勾选结果当成显式清单传进来，`explicit_items`
+      恒为 True。旧逻辑在这条分支上只拦账本命中的 `duplicate_of`、放过
+      `same_content_of`，于是每切一次账号就多一份同名同内容的副本
+      （实测一轮 14 条，指纹与原件完全一致），用户看到的就是「会话重复」。
+      同一段对话在侧边栏出现两次不是用户意图，这个语义只能由这里兜住。
     """
-    if plan.explicit_items:
-        return plan.copyable
     return [i for i in plan.copyable if not i.same_content_of]
 
 
@@ -828,7 +829,7 @@ def execute_copy(
     skipped = len(plan.copyable) - len(items)
     if skipped:
         report.warnings.append(
-            f"跳过 {skipped} 条目标账号里已有同内容的会话（要强制复制，请在清单里逐条勾选）。"
+            f"跳过 {skipped} 条：目标账号里已有相同内容的会话（同一段对话不重复复制）。"
         )
     if not items:
         return report
