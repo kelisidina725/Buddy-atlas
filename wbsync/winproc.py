@@ -31,7 +31,19 @@ from typing import Callable, Iterator
 IS_WINDOWS = os.name == "nt"
 
 # 客户端进程名（不含 .exe，比较时统一小写去扩展名）
+#
+# ⚠️ 实测 CN 版客户端主进程叫 `WorkBuddy-app.exe`（5.12.2 起如此），
+#    只精确匹配 workbuddy / codebuddy 会把「客户端正在运行」判成「未运行」：
+#    守卫于是放行写入，客户端并发写同一个库，`sessions` 的索引与表直接错位
+#    （integrity_check 报 `wrong # of entries in index ...`，随后任何回表查询
+#    都抛 `database disk image is malformed`）。这是必须守住的红线，
+#    所以这里按「名字族」匹配而不是精确相等。
 CLIENT_NAMES = ("workbuddy", "codebuddy")
+
+# 名字以客户端名开头但**不是**客户端的常驻进程：
+# `Workbuddy Remote Service` 装完就一直挂着，把它算成「客户端在运行」等于让
+# 用户永远无法写入；更新器同理，它们也都不碰 sessions 库。
+_NOT_CLIENT_HINTS = ("service", "svc", "update", "updater", "installer", "crashpad")
 
 TH32CS_SNAPPROCESS = 0x00000002
 INVALID_HANDLE_VALUE = -1
@@ -144,9 +156,22 @@ def _iter_posix() -> Iterator[ProcInfo]:
 
 
 def find_by_stem(stems: tuple[str, ...] = CLIENT_NAMES) -> list[ProcInfo]:
-    """按进程名（去扩展名、小写）找进程。"""
+    """按名字族找客户端进程。
+
+    给定 `("workbuddy",)` 时，`workbuddy.exe` 与 `WorkBuddy-app.exe` 都能命中；
+    名字以客户端名开头、但属于常驻服务/更新器的进程按 `_NOT_CLIENT_HINTS` 排除
+    （它们不碰 sessions 库，算进来会让「客户端在运行」永远为真）。
+    """
     wanted = {normalize(s) for s in stems}
-    return [p for p in iter_processes() if p.stem in wanted]
+    out: list[ProcInfo] = []
+    for p in iter_processes():
+        stem = p.stem
+        if not any(stem == w or stem.startswith(w) for w in wanted):
+            continue
+        if any(hint in stem for hint in _NOT_CLIENT_HINTS):
+            continue
+        out.append(p)
+    return out
 
 
 def is_running(stems: tuple[str, ...] = CLIENT_NAMES) -> bool:

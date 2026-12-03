@@ -29,7 +29,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import applog, paths, winproc
+from . import applog, dbcopy, paths, winproc
 
 # 备份目录：放在数据目录内，随用户数据一起，不散落到系统临时目录
 BACKUP_DIR_NAME = "wbsync-backup"
@@ -123,9 +123,16 @@ def backup_dir(base: str | os.PathLike[str] | None = None) -> Path:
     return root / BACKUP_DIR_NAME
 
 
-def _sidecars(p: Path) -> list[Path]:
+def _sidecars(p: Path, *, include_shm: bool = True) -> list[Path]:
+    """边车文件清单。
+
+    备份时全要（死文件，不打开，留着更完整）；复制成可写副本时只带 -wal ——
+    -shm 是运行期共享内存索引，搬过去会把别的进程的索引状态混进来，见 dbcopy。
+    """
     out = []
     for suffix in ("-wal", "-shm"):
+        if suffix == "-shm" and not include_shm:
+            continue
         side = p.with_name(p.name + suffix)
         if side.is_file():
             out.append(side)
@@ -382,14 +389,18 @@ class DbEditSession:
         self.tmpdir = Path(tempfile.mkdtemp(prefix="wbsync-edit-"))
         dst = self.tmpdir / self.db_path.name
         shutil.copy2(self.db_path, dst)
-        # wal/shm 一起带上：副本打开时会自动 checkpoint，从而包含最新数据
-        for side in _sidecars(self.db_path):
+        # wal 一起带上：副本打开时会自动 checkpoint，从而包含最新数据。
+        # shm 不带 —— 它是运行期易失索引，带上会把别的进程的索引状态混进来（见 dbcopy）
+        for side in _sidecars(self.db_path, include_shm=False):
             shutil.copy2(side, dst.with_name(dst.name + side.name[len(self.db_path.name):]))
         self.copy_path = dst
 
         conn = sqlite3.connect(str(dst), timeout=BUSY_TIMEOUT)
         conn.row_factory = sqlite3.Row
         self.conn = conn
+        # 源库索引已损坏时，在这次写入里顺手修好：改完的副本要整体替换回原库，
+        # 索引跟着重建，用户之后在客户端里也不会读到坏索引。
+        dbcopy.heal_session_indexes(conn)
         return conn
 
     def __exit__(self, exc_type, exc, tb) -> None:
@@ -448,7 +459,12 @@ def verify_db_readable(db_path: Path, expect_table: str | None = None) -> bool:
     conn = None
     try:
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=BUSY_TIMEOUT)
-        conn.execute("PRAGMA integrity_check").fetchone()
+        # ⚠️ 必须判内容：integrity_check 发现问题时**不抛异常**，而是把问题逐行返回。
+        #    只 fetchone() 不判结果，等于把「索引条目数不符」当成校验通过 ——
+        #    写后校验就形同虚设了（历史上正是这样漏过一份坏索引库）。
+        row = conn.execute("PRAGMA integrity_check").fetchone()
+        if row is None or str(row[0]).strip().lower() != "ok":
+            return False
         if expect_table:
             row = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1",

@@ -620,7 +620,8 @@ def plan_copy(
     ledger = load_ledger(base)
     produced = lineage(ledger)
 
-    with dbcopy.readonly_db_copy(plan.db_path) as conn:
+    health: dict = {}
+    with dbcopy.readonly_db_copy(plan.db_path, health=health) as conn:
         rows = _read_rows(conn, source_uid)
         alive = _target_cids(conn, target_uid)
         # 目标账号的行也要拿来判重：账本只认本工具复制过的副本，客户端自身 /
@@ -642,6 +643,14 @@ def plan_copy(
                 for r in dead_rows
                 if str(r[1] or "").lower() != "cloud"
             }
+
+    # 索引损坏是客户端异常退出的后遗症（表数据完好）：副本上已重建，读得到就继续，
+    # 但要让用户知道库本身动过手术 —— 否则下次客户端里出问题会找不到线索
+    if health.get("state") == "healed":
+        plan.warnings.append(
+            "会话库索引已损坏，已在本工具内重建后读取（原库未改动）。"
+            "建议完全退出客户端后重新打开，让它自己整理一次。"
+        )
 
     for row in rows:
         cid = str(row.get("id") or "")
