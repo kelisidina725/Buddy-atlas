@@ -36,6 +36,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import sqlite3
 import time
 import uuid
@@ -95,6 +96,12 @@ class CopyItem:
     # 目标账号里已有**内容等价、只是 cid 不同**的会话（空串 = 没有）。
     # 与 duplicate_of 的区别：这条账本里没记，是靠正文摘要认出来的。
     same_content_of: str = ""
+    # 目标账号里已有同一段对话的**旧版本**（它的全文是本次源的前缀，只是更短）。
+    # 非空 = 本次把缺的行追加上去，不新建会话。与 same_content_of 的区别：
+    # 那个是内容**完全相同**（再复制一份纯属重复），这个是内容**更少**（该补齐）。
+    append_to: str = ""
+    append_lines: int = 0  # 要补的行数，仅用于文案
+    append_common: int = 0  # 目标当前行数，追加前的前置校验值
 
     @property
     def copyable(self) -> bool:
@@ -126,6 +133,8 @@ class CopyItem:
             return "已复制过"
         if self.same_content_of:
             return "已有相同内容"
+        if self.append_to:
+            return f"可追加 {self.append_lines} 行"
         return "有正文"
 
 
@@ -206,13 +215,18 @@ class CopyReport:
     # 只留计数：用户要看的是副本落在哪个分组，不是表里多了几行。
     spaces_created: int = 0
     spaces_attached: int = 0
+    # 追加进目标账号已有会话的条数 / 行数（不是新建会话，不能算进 copied）
+    appended: int = 0
+    appended_lines: int = 0
 
     @property
     def ok(self) -> bool:
-        return bool(self.copied) and not self.failed
+        return bool(self.copied or self.appended) and not self.failed
 
     def summary(self) -> str:
         parts = [f"已复制 {len(self.copied)} 条会话"]
+        if self.appended:
+            parts.append(f"追加 {self.appended} 条会话的增量（{self.appended_lines} 行）")
         if self.body_bytes:
             parts.append(f"正文 {_human_size(self.body_bytes)}")
         if self.edge_registered and self.edge_registered < len(self.copied):
@@ -775,6 +789,17 @@ def _copy_body(src: Path, dst: Path, cid: str, new_cid: str) -> int:
     return len(text.encode("utf-8"))
 
 
+def _backup_body(root: Path, path: Path) -> None:
+    """把即将被追加改写的正文单独存一份进本次备份目录。
+
+    库备份覆盖不到正文文件，而追加是**就地改写**用户已有的会话 ——
+    没有这一份，改坏了就只剩客户端里的历史消息可看。与 align 的同名动作同口径。
+    """
+    dst = root / "bodies" / path.name
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(path, dst)
+
+
 def _row_values(conn: sqlite3.Connection, cid: str) -> tuple[list[str], list]:
     cur = conn.execute('SELECT * FROM "sessions" WHERE id = ?', (cid,))
     row = cur.fetchone()
@@ -863,7 +888,7 @@ def copy_items(plan: CopyPlan) -> list[CopyItem]:
       （实测一轮 14 条，指纹与原件完全一致），用户看到的就是「会话重复」。
       同一段对话在侧边栏出现两次不是用户意图，这个语义只能由这里兜住。
     """
-    return [i for i in plan.copyable if not i.same_content_of]
+    return [i for i in plan.copyable if not i.same_content_of and not i.append_to]
 
 
 def execute_copy(
@@ -879,13 +904,15 @@ def execute_copy(
     """
     report = CopyReport()
     items = copy_items(plan)
+    # 追加项单独走一条路：它们改写目标账号里已有的会话，不新建行、不新建正文
+    appends = [i for i in plan.copyable if i.append_to and not i.same_content_of]
     report.warnings.extend(plan.warnings)
-    skipped = len(plan.copyable) - len(items)
+    skipped = len(plan.copyable) - len(items) - len(appends)
     if skipped:
         report.warnings.append(
             f"跳过 {skipped} 条：目标账号里已有相同内容的会话（同一段对话不重复复制）。"
         )
-    if not items:
+    if not items and not appends:
         return report
 
     # 铁律 1：客户端运行中一律拒写
@@ -895,13 +922,47 @@ def execute_copy(
     edge_path = plan.edge_db_path or paths.edge_sync_db_path(base)
     now = int(time.time() * 1000)
 
-    # ---- 备份：整批一次（正文不改原文件，只新增，不需要备份）
+    # ---- 备份：整批一次（复制只新增文件；追加会改正文，另单独留一份）
     db_files = [p for p in (db_path, edge_path) if p.is_file()]
     if backup:
         try:
             report.backup = guard.create_backup(db_files, base=base, label="copy")
         except OSError as exc:
             report.warnings.append(f"备份失败（继续）：{exc.strerror or exc}")
+
+    # ---- phase 0：把缺的行追加进目标账号已有的旧版本
+    #
+    # 为什么要有这一步：判重此前只有「账本重复」与「内容完全相同」两级。
+    # 目标里是同一段对话的旧版本时（短的那份是长的前缀），内容不相等，
+    # 于是被当成新会话再复制一份 —— 侧边栏里同一标题躺着两条，用户无从分辨。
+    #
+    # 改写用户已有的正文比新增危险，所以：没有备份目录就绝不裸写。
+    if appends:
+        bodies = _bodies_index(base)
+        for item in appends:
+            src = (bodies.get(item.cid) or [None])[0]
+            tgt = (bodies.get(item.append_to) or [None])[0]
+            if src is None or tgt is None:
+                report.failed.append((item.cid, "追加失败：找不到源或目标正文"))
+                continue
+            if report.backup is None:
+                report.failed.append((item.cid, "追加失败：本次没有备份目录"))
+                continue
+            try:
+                _backup_body(report.backup.root, tgt)
+            except OSError as exc:
+                report.failed.append((item.cid, f"追加失败：正文备份失败（{exc.strerror or exc}）"))
+                continue
+            written = append_delta(src, tgt, item.cid, item.append_to, item.append_common)
+            if written < 0:
+                # 目标已不是源的前缀（计划过期或内容分叉）——不动它，如实报失败
+                report.failed.append((item.cid, "追加失败：目标正文已与源分叉，未改动"))
+                continue
+            report.appended += 1
+            report.appended_lines += item.append_lines
+            report.body_bytes += written
+            if progress is not None:
+                progress(0, len(appends), f"追加 {report.appended}/{len(appends)}")
 
     # ---- phase A：并行复制正文（纯新增文件，互不相干）
     total = len(items)

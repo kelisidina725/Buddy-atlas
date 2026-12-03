@@ -763,6 +763,43 @@ def _backup_body_file(root: Path, path: Path) -> None:
     shutil.copy2(path, dst)
 
 
+def annotate_appends(
+    plan: "copysession.CopyPlan",
+    target_uid: str,
+    base=None,
+) -> int:
+    """把 plan 里「目标账号已有同族旧版本」的项标成追加，返回标注条数。
+
+    ## 为什么切换流程需要它
+
+    切换账号的复制路径（`copysession.plan_copy`）只有两级判重：账本里记过的
+    重复、内容完全相同的副本。缺第三级 —— 目标里是同一段对话的**旧版本**
+    （短的那份是长的前缀）。内容不相等，于是被判成「新会话」再复制一份，
+    侧边栏里同一标题就躺着两条，一条停在半路、一条是完整的。
+
+    对齐页早就处理了这种情况，用的就是下面的 `_FamilyIndex`。这里把同一套判据
+    暴露给切换流程，两边口径一致，不另造规则。
+
+    只改 `plan` 对象，不写盘；标注后由 `copysession.execute_copy` 走追加。
+    """
+    if not plan.items or not target_uid:
+        return 0
+    fam = _FamilyIndex([target_uid], base)
+    marked = 0
+    for item in plan.items:
+        # 已被更确定的判定处理过（不可复制 / 账本重复 / 内容完全相同）就不再掺和
+        if item.block_reason or item.duplicate_of or item.same_content_of or item.append_to:
+            continue
+        match = fam.match(target_uid, item)
+        if match is None or match.status != FAMILY_OLDER:
+            continue
+        item.append_to = match.target_cid
+        item.append_lines = match.add_lines
+        item.append_common = match.dst_lines
+        marked += 1
+    return marked
+
+
 def plan_align(
     uids: list[str],
     labels: accounts.AccountLabels | None = None,

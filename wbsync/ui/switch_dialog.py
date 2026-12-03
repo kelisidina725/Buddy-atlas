@@ -56,7 +56,8 @@ from PySide6.QtWidgets import (
 )
 
 from .. import accounts as accounts_mod
-from .. import copysession, deletionsync, memorymerge, spaces as spaces_mod, switch as switch_mod, uistate, vault
+from .. import align, copysession, deletionsync, memorymerge
+from .. import spaces as spaces_mod, switch as switch_mod, uistate, vault
 from . import icons, theme
 
 _STEPS = ("目标与来源", "迁移内容", "确认")
@@ -530,10 +531,17 @@ class SwitchAccountDialog(QDialog):
             # 与执行口径一致：开关打开时，已在本机删除过的会话不再出现在可复制项里
             skip_deleted_family=self.chk_delete_sync.isChecked(),
         )
+        # 目标账号里已有同一段对话的旧版本（短的那份是长的前缀）→ 追加缺的行，
+        # 不再新建第二条。判据与「本机账号对齐」页完全一致，不另造规则。
+        try:
+            appended = align.annotate_appends(plan, self._target_uid, self._base)
+        except Exception:  # noqa: BLE001 - 标注失败只影响要不要追加，不该挡住复制
+            appended = 0
         self._plan = plan
         self._fill_sessions(plan, keep if reselect else None)
         self.lbl_copy_note.setText(
             f"源账号共 {len(plan.items)} 条会话，其中 {len(plan.copyable)} 条可复制"
+            + (f"，{appended} 条将追加到已有会话（不新建）" if appended else "")
             + (f"，{len(plan.same_content)} 条已有相同内容" if plan.same_content else "")
             + (f"，{len(plan.duplicates)} 条之前已复制过" if plan.duplicates else "")
             + (
