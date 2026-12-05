@@ -1,39 +1,40 @@
-"""账号页 —— 每个账号一张卡片（C 端参考图重做，2026-11-04）。
+"""账号页 —— 左列表 + 右详情（对齐 2026-12-06 原型）。
 
-## 为什么从五列表格改成卡片
+## 为什么从「卡片网格」改成「列表 + 详情」
 
-表格把「头像 / 名字 / 编号 / 积分 / 会话 / 最近使用 / 操作」压进 48px 行高，
-两个账号时只占约 100px，其余全是一张撑满窗口的白卡片空腔。参考图的做法是
-**一屏一张外层面板 + 每账号一张卡**：身份信息在卡头，三格统计在卡中，动作在
-卡尾，卡片只按内容收高，留白落在浅灰画布上。
+卡片网格把每个账号的身份、三格统计、两个按钮横向摊开，账号一多就要滚很久，
+而且每张卡都重复一遍「积分 / 会话 / 最近使用」的列名。原型的做法是
+**左侧一列窄列表（只看这是谁、还剩多少）+ 右侧一块详情（到期明细、动作）**：
+扫视在左、操作在右，列表能一屏装下更多账号。
 
 ## 两个「切换」仍然必须分开
 
-    查看  —— 看谁的会话，纯界面筛选，无损、可反复（点卡片空白处）
-    登录  —— 客户端此刻是谁登录着，要关客户端、改认证文件（卡尾「切换账号」）
+    查看  —— 看谁的会话，纯界面筛选，无损、可反复（点列表行）
+    登录  —— 客户端此刻是谁登录着，要关客户端、改认证文件（行内/详情按钮）
 
-当前登录身份 = 绿框浅绿底 + 「当前账号」徽标 + 一枚禁用的灰色「切换」；
-其余账号 = 白卡 + 绿色描边「切换账号」。默认态下登录账号也是查看中的账号，
-两者分离时才在名字旁补一个「查看中」标记，参考图的默认画面不被多出来的元素打乱。
+行内「当前账号」徽标表示登录身份；「查看中」表示此刻正在看谁的会话。
+默认态下两者是同一个账号，所以只在分离时才把「查看中」标出来。
 
-## 积分与会话数都不是猜的
+## 数据不是猜的
 
-第一格统计从「套餐」改成「可用积分」，数据来自 Buddy Switch 落盘的观察快照
-（见 `wbsync/credits.py`）：本机没装、文件坏了、没有对应账号，一律显示「—」，
-绝不拿 0 冒充余额。会话数在点卡片「查看」时**按该 uid 单独只读盘一次**
-（`main_window.count_visible_for_uid`），不改 `_scan_uid`、不改导出口径，
-所以「只看」依然是无损操作；数完把「待盘点」换成真实条数，
-计数结果按 uid 记在页面里，重盘时清空。只读盘失败就保留「待盘点」，不写假 0。
+积分来自观察快照（`wbsync/credits.py`）：本机没装、文件坏了、没有对应账号，
+一律显示「—」，绝不拿 0 冒充余额。逐批到期明细同理，拿不到就只说「没有明细」。
+**整页只读一次快照**（`credits.read_credits()`），再分发给行与详情 —— 旧实现
+每张卡各读一遍 478KB 文件，4 个账号就是 4 次解析。
+
+会话数在点行「查看」时**按该 uid 单独只读盘一次**（`main_window.count_visible_for_uid`），
+不改 `_scan_uid`、不改导出口径；数完把「待盘点」换成真实条数，失败就保留
+「待盘点」，不写假 0。
 
 ## 保留下来的契约
 
-信号、⋯ 菜单、空态、`set_accounts()` 参数全部照旧；
-`_COLUMNS` 留作打包自检的构造能力探针（统计数据始终是这三格）。
+信号、⋯ 菜单、空态、`set_accounts()` 参数、只读接口（`infos/count/card/
+session_count/apply_session_count`）全部照旧；`_COLUMNS` 留作打包自检的
+构造能力探针。
 """
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QPalette
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QFrame,
     QGridLayout,
@@ -53,7 +54,6 @@ from . import icons
 from .format import human_ago
 from .page_base import HeadedPage
 from .theme import (
-    BG_PAGE,
     CONTENT_PADDING,
     TEXT_MUTED,
     TEXT_SECONDARY,
@@ -61,6 +61,7 @@ from .theme import (
     account_avatar_qss,
 )
 
+# 打包自检的构造能力探针：账号页必须还能被无参构造出来
 _COLUMNS = ["积分", "会话", "最近使用"]
 
 # 「让所有账号共用同一份数据」暂时收起 —— 它等价于跑一次「本机账号对齐」，
@@ -75,22 +76,20 @@ _SHOW_SHARE_OPTION = False
 _SHOW_ALIGN_OPTION = False
 
 AVATAR_SIZE = 40
-# 卡片高度按视口自适应：上限 282 保证卡内三段不空，下限 256 恰好等于卡片内容的
-# 最小高度（实测 minimumSizeHint 255，再低按钮就会被裁）。以前写死 400，
-# 在 1114×660 的默认窗口上把页脚整句挤出了视口。
-CARD_FLOOR = 256
-CARD_MAX_HEIGHT = 282
-# 面板底边与视口底之间留一点画布，参考图里也是这样收尾的
-PANEL_BOTTOM_GAP = 16
+ROW_HEIGHT = 72
+DETAIL_AVATAR = 52
+LIST_WIDTH = 320
+EXPIRE_ROWS = 7
 
 
-def _rule(css: str = "") -> QFrame:
-    line = QFrame()
-    line.setObjectName("AccountRule")
-    line.setFixedHeight(1)
-    if css:
-        line.setStyleSheet(css)
-    return line
+def _clear_layout(layout) -> None:
+    """清空一个布局里的控件（重建到期列表、重建账号行时用）。"""
+    while layout.count():
+        item = layout.takeAt(0)
+        widget = item.widget()
+        if widget is not None:
+            widget.setParent(None)
+            widget.deleteLater()
 
 
 def _esc(text: str) -> str:
@@ -102,8 +101,8 @@ def _esc(text: str) -> str:
     )
 
 
-class AccountCard(QFrame):
-    """一张账号卡：身份 → 统计 → 动作，三段各有一条细分隔线。"""
+class AccountRow(QFrame):
+    """左侧列表的一行：头像 / 名字 + 积分 / 当前账号徽标 + 切换。"""
 
     view_clicked = Signal(str)
     switch_requested = Signal(str)
@@ -111,95 +110,49 @@ class AccountCard(QFrame):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.uid = ""
-        self._active = False
-        self.setObjectName("AccountCard")
+        self._login = False
+        self._viewing = False
+        self.setObjectName("AccountRow")
         # QFrame 也要显式打开，否则 QSS 的 background/border 不一定画得出来
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self.setMinimumHeight(CARD_FLOOR)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.setFixedHeight(ROW_HEIGHT)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
-        v = QVBoxLayout(self)
-        v.setContentsMargins(20, 18, 20, 18)
-        v.setSpacing(0)
+        h = QHBoxLayout(self)
+        h.setContentsMargins(12, 10, 12, 10)
+        h.setSpacing(12)
 
-        # ---- 卡头：头像 / 名字 / 当前账号徽标
-        head = QHBoxLayout()
-        head.setSpacing(10)
         self.avatar = QLabel()
         self.avatar.setFixedSize(AVATAR_SIZE, AVATAR_SIZE)
         self.avatar.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        head.addWidget(self.avatar, 0, Qt.AlignmentFlag.AlignVCenter)
+        h.addWidget(self.avatar, 0, Qt.AlignmentFlag.AlignVCenter)
 
+        info = QVBoxLayout()
+        info.setSpacing(3)
+        info.setContentsMargins(0, 0, 0, 0)
         self.name = QLabel()
-        self.name.setObjectName("AcctName")
-        head.addWidget(self.name, 0, Qt.AlignmentFlag.AlignVCenter)
-        self.viewing = QLabel("查看中")
-        self.viewing.setObjectName("AcctBadge")
-        self.viewing.setVisible(False)
-        head.addWidget(self.viewing, 0, Qt.AlignmentFlag.AlignVCenter)
-        head.addStretch(1)
-        self.badge = QLabel("当前账号")
-        self.badge.setObjectName("AcctBadge")
-        head.addWidget(self.badge, 0, Qt.AlignmentFlag.AlignVCenter)
-        v.addLayout(head)
-
-        v.addSpacing(10)
+        self.name.setObjectName("RowName")
+        info.addWidget(self.name)
+        # 第二行兼作「积分」文案；uid_text() 走这里，保持旧只读接口可用
         self.uid_label = QLabel()
-        self.uid_label.setObjectName("AcctId")
-        self.uid_label.setTextInteractionFlags(
-            Qt.TextInteractionFlag.TextSelectableByMouse
-        )
-        v.addWidget(self.uid_label)
+        self.uid_label.setObjectName("RowPoints")
+        info.addWidget(self.uid_label)
+        h.addLayout(info, 1)
 
-        v.addSpacing(18)
-        self.rule1 = _rule()
-        v.addWidget(self.rule1)
-
-        # ---- 统计：三格，列名在上、值在下
-        v.addStretch(1)
-        stats = QGridLayout()
-        stats.setHorizontalSpacing(8)
-        stats.setVerticalSpacing(8)
-        for col in range(3):
-            stats.setColumnStretch(col, 1)
-        self.stat_keys: list[QLabel] = []
-        self.stat_vals: list[QLabel] = []
-        for col, key in enumerate(_COLUMNS):
-            k = QLabel(key)
-            k.setObjectName("StatKey")
-            val = QLabel("—")
-            val.setObjectName("StatValMuted")
-            stats.addWidget(k, 0, col, Qt.AlignmentFlag.AlignLeft)
-            stats.addWidget(val, 1, col, Qt.AlignmentFlag.AlignLeft)
-            self.stat_keys.append(k)
-            self.stat_vals.append(val)
-        v.addLayout(stats)
-
-        # 两处伸缩把多余高度分给「身份 → 统计」与「统计 → 卡尾」，
-        # 不会把空白全堆在第二条线到按钮之间（参考图是上下均分的）。
-        v.addSpacing(18)
-        self.rule2 = _rule()
-        v.addWidget(self.rule2)
-        v.addStretch(1)
-
-        # ---- 卡尾：当前账号给禁用态，其余给绿色描边按钮
-        v.addSpacing(12)
-        actions = QHBoxLayout()
-        actions.setSpacing(8)
-        actions.addStretch(1)
-        self.btn_current = QPushButton("  切换")
-        self.btn_current.setObjectName("AcctCurrent")
-        self.btn_current.setIcon(icons.glyph_icon("minus_circle", TEXT_TERTIARY, 13))
-        self.btn_current.setFixedHeight(38)
-        self.btn_current.setEnabled(False)
-        self.btn_current.setToolTip("客户端此刻已登录这个账号")
-        actions.addWidget(self.btn_current)
+        right = QVBoxLayout()
+        right.setSpacing(4)
+        right.setContentsMargins(0, 0, 0, 0)
+        right.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.badge = QLabel("")
+        self.badge.setObjectName("RowBadge")
+        self.badge.setVisible(False)
+        right.addWidget(self.badge, 0, Qt.AlignmentFlag.AlignRight)
 
         self.btn_switch = QPushButton("切换账号")
-        self.btn_switch.setObjectName("AcctSwitch")
+        self.btn_switch.setObjectName("RowSwitch")
         self.btn_switch.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_switch.setFixedHeight(38)
+        self.btn_switch.setFixedHeight(28)
         self.btn_switch.setToolTip(
             "把客户端登录身份切到这个账号：备份认证文件 → 关闭客户端 → "
             "改写登录凭据 → 重新启动"
@@ -207,97 +160,100 @@ class AccountCard(QFrame):
         self.btn_switch.clicked.connect(
             lambda _checked=False: self.switch_requested.emit(self.uid)
         )
-        actions.addWidget(self.btn_switch)
-        v.addLayout(actions)
-
-        self.set_active(False)
+        right.addWidget(self.btn_switch, 0, Qt.AlignmentFlag.AlignRight)
+        h.addLayout(right, 0)
 
     # ------------------------------------------------------------ 状态
     def set_active(self, on: bool) -> None:
-        self._active = bool(on)
-        # 只换 objectName 让全局 QSS 接管两态；给卡片本身 setStyleSheet 会
-        # 把下面徽标/统计/按钮的全局样式一起挡掉（实测过一次）。
-        self.setObjectName("AccountCardActive" if on else "AccountCard")
+        self._login = bool(on)
+        self.setObjectName("AccountRowActive" if on else "AccountRow")
         self.avatar.setStyleSheet(account_avatar_qss(on, AVATAR_SIZE))
-        self.badge.setVisible(on)
-        self.btn_current.setVisible(on)
-        self.btn_switch.setVisible(not on)
-        line_css = (
-            "QFrame{background:#DCEFE3;border:none;}" if on
-            else "QFrame{background:#EEF1F4;border:none;}"
-        )
-        self.rule1.setStyleSheet(line_css)
-        self.rule2.setStyleSheet(line_css)
         self.style().unpolish(self)
         self.style().polish(self)
 
     def set_viewing(self, on: bool) -> None:
-        self.viewing.setVisible(bool(on))
+        self._viewing = bool(on)
+        self._apply_badge()
 
-    def _stat(self, col: int, text: str) -> None:
-        lbl = self.stat_vals[col]
-        lbl.setText(text or "—")
-        muted = text in ("", "—", "待盘点", "本机无数据")
-        lbl.setObjectName("StatValMuted" if muted else "StatVal")
-        lbl.style().unpolish(lbl)
-        lbl.style().polish(lbl)
+    def _apply_badge(self) -> None:
+        """徽标三态：当前账号（绿）/ 查看中（浅）/ 不显示。
 
-    def set_data(self, info: accounts_mod.AccountInfo, *, login: bool,
-                 unscanned: bool, session_count: int | None = None) -> None:
+        两枚徽标不并存：同一行同时说「这是登录身份」和「正在看它」是废话，
+        原型也只留一个位置。
+        """
+        if self._login:
+            text, name = "当前账号", "RowBadge"
+        elif self._viewing:
+            text, name = "查看中", "RowBadgeIdle"
+        else:
+            text, name = "", "RowBadge"
+        self.badge.setText(text)
+        self.badge.setObjectName(name)
+        self.badge.setVisible(bool(text))
+        self.badge.style().unpolish(self.badge)
+        self.badge.style().polish(self.badge)
+
+    def set_data(
+        self,
+        info: accounts_mod.AccountInfo,
+        credit: "credits.Credit | None",
+        *,
+        login: bool,
+        viewing: bool,
+        unscanned: bool,
+        session_count: int | None = None,
+    ) -> None:
         self.uid = info.uid
         label = info.name or info.uid
         self.set_active(login)
+        self._viewing = bool(viewing)
         self.avatar.setText(label[:1] or "?")
         self.name.setText(label)
-        self.uid_label.setText(f"ID  {_esc(info.uid)}")
+        self.uid_label.setText(f"积分 {credit.value_text if credit else '—'}")
+        self._apply_badge()
 
-        credit = credits.credit_for(info.uid)
-        counted = session_count is not None
-        # 「本机没有它的数据」和「还没盘点」是两件事：
-        # 前者等再久也不会变出条数，写「待盘点」等于让用户白等一轮。
-        no_data = not info.has_local_data
-        if no_data:
-            count = "—"
-        elif counted:
-            count = f"{session_count} 条"
-        elif unscanned:
-            count = "—"           # 没盘过就没有可信条数，不显示陈旧数字
-        else:
-            count = f"{info.visible_count} 条" if info.visible_count else "—"
-        if no_data:
-            when = "本机无数据"
-        elif unscanned and not counted:
-            when = "待盘点"
-        else:
-            when = "正在使用" if login else (human_ago(info.last_used) or "—")
-        self._stat(0, credit.value_text if credit else "—")
-        self._stat(1, count)
-        self._stat(2, when)
-
-        self.setToolTip(
-            "\n".join(
-                b for b in (
-                    label,
-                    f"编号 {info.uid}",
-                    f"客户端昵称 {info.nickname}"
-                    if info.nickname and info.nickname != label else "",
-                    f"可用积分 {credit.value_text}（{credit.time_text}观察）"
-                    if credit else "可用积分：本机没有积分快照",
-                    "本机没有这个账号的数据（会话库、账号目录、凭据库都没有）；"
-                    "用客户端登录一次，再重新盘点即可" if no_data else "",
-                    "尚未盘点，点卡片查看时会按此账号只读盘点一次" if unscanned and not counted and not no_data else "",
-                ) if b
-            )
-        )
+        self.btn_switch.setEnabled(not login)
+        # 文案固定「切换账号」：登录账号的按钮只置灰，不再把字样改成
+        # 「当前账号」—— 那会和右上角的徽标重复显示两次，看不出哪个是状态
+        self.btn_switch.setText("切换账号")
         self.btn_switch.setToolTip(
+            "客户端此刻已登录这个账号" if login else
             f"把客户端登录身份切到「{label}」：备份认证文件 → 关闭客户端 → "
             "改写登录凭据 → 重新启动"
         )
 
+        # hover 看逐批到期明细；会话数/最近使用并进同一个浮层，
+        # 行内不再铺三格统计（原型列表只留积分）
+        extra: list[str] = []
+        if not info.has_local_data:
+            extra.append("本机没有这个账号的数据（会话库、账号目录、凭据库都没有）")
+        else:
+            shown = session_count if session_count is not None else None
+            if shown is not None:
+                extra.append(f"本机会话 {shown} 条")
+            elif unscanned:
+                extra.append("会话数待盘点（点这一行会按此账号只读盘点一次）")
+            elif info.visible_count:
+                extra.append(f"本机会话约 {info.visible_count} 条")
+        when = "正在使用" if login else (human_ago(info.last_used) if info.last_used else "")
+        if when:
+            extra.append(f"最近使用 {when}")
+        tip = "\n".join(
+            b for b in (
+                f"编号 {info.uid}",
+                credits.expiry_tooltip(credit, EXPIRE_ROWS),
+                *extra,
+            ) if b
+        )
+        self.setToolTip(tip)
+        # 子控件的 tooltip 会盖住父控件的，两处都要挂同一份
+        self.name.setToolTip(tip)
+        self.uid_label.setToolTip(tip)
+
     # ------------------------------------------------------------ 交互
     def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt 命名
         if event.button() == Qt.MouseButton.LeftButton:
-            # 点按钮是「切换登录身份」，点卡片其余位置才只是「查看」（无损）
+            # 点按钮是「切换登录身份」，点行内其余位置才是「查看」（无损）
             child = self.childAt(event.position().toPoint())
             on_button = False
             while child is not None and child is not self:
@@ -310,6 +266,322 @@ class AccountCard(QFrame):
         super().mousePressEvent(event)
 
 
+class AccountDetail(QFrame):
+    """右侧详情：身份 → 积分与到期明细 → 动作 → 移出账号。"""
+
+    switch_requested = Signal(str)
+    refresh_credits_requested = Signal(str)
+    refresh_token_requested = Signal(str)
+    remove_requested = Signal(str)
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.uid = ""
+        self._login = False
+        self.setObjectName("AcctDetail")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+
+        outer = QVBoxLayout(self)
+        # 底边留 12 而不是 20：内容正好比视口高一点点时会常驻一条竖向滚动条，
+        # 那条滚动条什么也滚不动，纯粹是视觉噪音
+        outer.setContentsMargins(20, 20, 20, 12)
+        outer.setSpacing(16)
+
+        # ---- 空态：没选中任何账号时只显示这一句
+        self.lbl_empty = QLabel("还没有识别到账号\n可以用右上角「添加账号」收一个")
+        self.lbl_empty.setObjectName("AcctEmpty")
+        self.lbl_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_empty.setVisible(False)
+        outer.addWidget(self.lbl_empty)
+
+        self.body = QWidget()
+        v = QVBoxLayout(self.body)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(16)
+        outer.addWidget(self.body)
+        outer.addStretch(1)
+
+        # ---- 身份
+        head = QHBoxLayout()
+        head.setSpacing(14)
+        self.avatar = QLabel()
+        self.avatar.setFixedSize(DETAIL_AVATAR, DETAIL_AVATAR)
+        self.avatar.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        head.addWidget(self.avatar, 0, Qt.AlignmentFlag.AlignVCenter)
+        names = QVBoxLayout()
+        names.setSpacing(4)
+        name_row = QHBoxLayout()
+        name_row.setSpacing(10)
+        self.name = QLabel()
+        self.name.setObjectName("AcctDetailName")
+        name_row.addWidget(self.name, 0)
+        self.badge = QLabel("当前账号")
+        self.badge.setObjectName("RowBadge")
+        self.badge.setVisible(False)
+        name_row.addWidget(self.badge, 0, Qt.AlignmentFlag.AlignVCenter)
+        name_row.addStretch(1)
+        names.addLayout(name_row)
+        self.sub = QLabel()
+        self.sub.setObjectName("AcctDetailSub")
+        names.addWidget(self.sub)
+        head.addLayout(names, 1)
+        v.addLayout(head)
+
+        # ---- 积分 + 到期明细
+        card = QFrame()
+        card.setObjectName("AcctPoints")
+        card.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        grid = QGridLayout(card)
+        grid.setContentsMargins(18, 18, 18, 18)
+        grid.setHorizontalSpacing(18)
+        grid.setVerticalSpacing(0)
+        grid.setColumnStretch(1, 1)
+        # 左栏按原型留足 200：积分大字和「积分到期」挤在一起时，30px 的数字
+        # 会被右栏顶回去，视觉上退化成和正文一样大
+        grid.setColumnMinimumWidth(0, 200)
+
+        total_box = QVBoxLayout()
+        total_box.setSpacing(6)
+        cap = QLabel("当前积分")
+        cap.setObjectName("AcctTotalCaption")
+        total_box.addWidget(cap)
+        self.total = QLabel("—")
+        self.total.setObjectName("AcctTotal")
+        total_box.addWidget(self.total)
+        total_box.addStretch(1)
+        grid.addLayout(total_box, 0, 0)
+
+        exp_box = QVBoxLayout()
+        exp_box.setSpacing(8)
+        exp_head = QHBoxLayout()
+        title = QLabel("积分到期")
+        title.setObjectName("AcctExpTitle")
+        exp_head.addWidget(title)
+        exp_head.addStretch(1)
+        self.exp_sub = QLabel("")
+        self.exp_sub.setObjectName("AcctExpSub")
+        exp_head.addWidget(self.exp_sub)
+        exp_box.addLayout(exp_head)
+
+        self.exp_list = QVBoxLayout()
+        self.exp_list.setSpacing(6)
+        exp_box.addLayout(self.exp_list)
+
+        exp_foot = QHBoxLayout()
+        self.exp_later = QLabel("")
+        self.exp_later.setObjectName("AcctExpFoot")
+        exp_foot.addWidget(self.exp_later)
+        exp_foot.addStretch(1)
+        self.exp_checked = QLabel("")
+        self.exp_checked.setObjectName("AcctExpChecked")
+        exp_foot.addWidget(self.exp_checked)
+        exp_box.addLayout(exp_foot)
+        grid.addLayout(exp_box, 0, 1)
+        v.addWidget(card)
+
+        # ---- 动作
+        self.btn_switch = QPushButton("切换到此账号")
+        self.btn_switch.setObjectName("AcctPrimary")
+        self.btn_switch.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_switch.setFixedHeight(40)
+        self.btn_switch.clicked.connect(
+            lambda _checked=False: self.switch_requested.emit(self.uid)
+        )
+        v.addWidget(self.btn_switch)
+
+        action_row = QHBoxLayout()
+        action_row.setSpacing(12)
+        self.btn_refresh_credits = QPushButton("刷新积分")
+        self.btn_refresh_credits.setObjectName("AcctSecondary")
+        self.btn_refresh_credits.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_refresh_credits.setFixedHeight(38)
+        self.btn_refresh_credits.setToolTip(
+            "只刷新这个账号的余额与到期明细（需该账号有明文凭据）"
+        )
+        self.btn_refresh_credits.clicked.connect(
+            lambda _checked=False: self.refresh_credits_requested.emit(self.uid)
+        )
+        action_row.addWidget(self.btn_refresh_credits, 1)
+
+        self.btn_refresh_token = QPushButton("刷新 Token")
+        self.btn_refresh_token.setObjectName("AcctSecondary")
+        self.btn_refresh_token.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_refresh_token.setFixedHeight(38)
+        self.btn_refresh_token.setToolTip(
+            "用 refresh token 向官方续期登录态；仅对官方登录添加的账号可用"
+        )
+        self.btn_refresh_token.clicked.connect(
+            lambda _checked=False: self.refresh_token_requested.emit(self.uid)
+        )
+        action_row.addWidget(self.btn_refresh_token, 1)
+        v.addLayout(action_row)
+
+        # ---- 移出账号（危险区）
+        danger = QFrame()
+        danger.setObjectName("AcctDanger")
+        danger.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        dv = QVBoxLayout(danger)
+        dv.setContentsMargins(0, 14, 0, 0)
+        dv.setSpacing(10)
+        drow = QHBoxLayout()
+        drow.setSpacing(12)
+        dtext = QVBoxLayout()
+        dtext.setSpacing(2)
+        dtitle = QLabel("移出账号")
+        dtitle.setObjectName("AcctDangerTitle")
+        dtext.addWidget(dtitle)
+        self.desc = QLabel(
+            "只从本工具账号页移出：凭据、会话、客户端数据都不会动，随时可以恢复。"
+        )
+        self.desc.setObjectName("AcctDangerDesc")
+        self.desc.setWordWrap(True)
+        dtext.addWidget(self.desc)
+        drow.addLayout(dtext, 1)
+        self.btn_remove = QPushButton("移出账号")
+        self.btn_remove.setObjectName("AcctRemove")
+        self.btn_remove.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_remove.setFixedHeight(36)
+        self.btn_remove.setToolTip("当前登录账号不能移出：移出后列表里就没有「谁登录着」了")
+        self.btn_remove.clicked.connect(self._ask_confirm)
+        drow.addWidget(self.btn_remove, 0, Qt.AlignmentFlag.AlignTop)
+        dv.addLayout(drow)
+
+        # ---- 行内二次确认（不弹第二个窗口：弹窗会盖住列表）
+        self.confirm = QFrame()
+        self.confirm.setObjectName("AcctConfirm")
+        self.confirm.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        cv = QHBoxLayout(self.confirm)
+        cv.setContentsMargins(14, 12, 14, 12)
+        cv.setSpacing(12)
+        self.confirm_text = QLabel("")
+        self.confirm_text.setObjectName("AcctConfirmText")
+        self.confirm_text.setWordWrap(True)
+        cv.addWidget(self.confirm_text, 1)
+        self.btn_cancel = QPushButton("取消")
+        self.btn_cancel.setObjectName("AcctSecondary")
+        self.btn_cancel.setFixedHeight(34)
+        self.btn_cancel.clicked.connect(lambda: self.confirm.setVisible(False))
+        cv.addWidget(self.btn_cancel, 0)
+        self.btn_confirm = QPushButton("确认移出")
+        self.btn_confirm.setObjectName("AcctRemove")
+        self.btn_confirm.setFixedHeight(34)
+        self.btn_confirm.clicked.connect(self._do_remove)
+        cv.addWidget(self.btn_confirm, 0)
+        self.confirm.setVisible(False)
+        dv.addWidget(self.confirm)
+        v.addWidget(danger)
+
+    # ------------------------------------------------------------ 交互
+    def _ask_confirm(self) -> None:
+        if not self.uid:
+            return
+        self.confirm_text.setText(
+            f"确定把「{self.name.text()}」移出账号页？\n"
+            "只影响本工具的显示，凭据和会话一条都不会删。"
+        )
+        self.confirm.setVisible(True)
+
+    def _do_remove(self) -> None:
+        self.confirm.setVisible(False)
+        if self.uid:
+            self.remove_requested.emit(self.uid)
+
+    # ------------------------------------------------------------ 数据
+    def set_data(
+        self,
+        info: accounts_mod.AccountInfo | None,
+        credit: "credits.Credit | None",
+        *,
+        login: bool = False,
+        session_count: int | None = None,
+        unscanned: bool = False,
+    ) -> None:
+        if info is None:
+            self.uid = ""
+            self.confirm.setVisible(False)
+            self.body.setVisible(False)
+            self.lbl_empty.setVisible(True)
+            return
+        self.uid = info.uid
+        self._login = bool(login)
+        self.body.setVisible(True)
+        self.lbl_empty.setVisible(False)
+        self.confirm.setVisible(False)
+
+        label = info.name or info.uid
+        self.avatar.setText(label[:1] or "?")
+        self.avatar.setStyleSheet(account_avatar_qss(login, DETAIL_AVATAR))
+        self.name.setText(label)
+        self.badge.setVisible(login)
+
+        bits = [accounts_mod.short_uid(info.uid)]
+        if not info.has_local_data:
+            bits.append("本机暂无数据")
+        elif session_count is not None:
+            bits.append(f"{session_count} 条会话")
+        elif unscanned:
+            bits.append("会话待盘点")
+        elif info.visible_count:
+            # 未单独数过、但盘点结果里已经知道条数：直接报，别显示「待盘点」
+            bits.append(f"{info.visible_count} 条会话")
+        when = human_ago(info.last_used) if info.last_used else ""
+        if when:
+            bits.append(f"最近使用 {when}")
+        self.sub.setText(" · ".join(bits))
+        self.sub.setToolTip(f"编号 {info.uid}")
+
+        self.total.setText(credit.value_text if credit else "—")
+        self._render_expiry(credit)
+
+        self.btn_switch.setEnabled(not login)
+        self.btn_switch.setText("当前账号" if login else "切换到此账号")
+        # 当前登录账号不能移出：移出后列表里就没有「谁登录着」了
+        self.btn_remove.setEnabled(not login)
+
+    def _render_expiry(self, credit: "credits.Credit | None") -> None:
+        _clear_layout(self.exp_list)
+        if credit is None:
+            self.exp_sub.setText("")
+            self.exp_later.setText("本机没有这个账号的积分快照")
+            self.exp_checked.setText("")
+            return
+        batches = credits.merge_minutes(credit.upcoming())
+        if not batches:
+            self.exp_sub.setText("")
+            self.exp_later.setText(
+                "当前没有未来到期的积分批次"
+                if credit.batches_at else
+                "没有逐批到期明细（点「刷新积分」可获取，需明文凭据）"
+            )
+            self.exp_checked.setText(
+                f"检查时间 {credits.clock_text(credit.batches_at)}" if credit.batches_at else ""
+            )
+            return
+        self.exp_sub.setText(
+            f"最快 {min(EXPIRE_ROWS, len(batches))} 批 / 共 {len(batches)} 批"
+        )
+        for expire_at, amount in batches[:EXPIRE_ROWS]:
+            row = QWidget()
+            h = QHBoxLayout(row)
+            h.setContentsMargins(0, 0, 0, 0)
+            h.setSpacing(10)
+            when = QLabel(credits.clock_text(expire_at, absolute=True))
+            when.setObjectName("AcctExpRow")
+            h.addWidget(when, 1)
+            value = QLabel(f"{amount:,.2f} 积分")
+            value.setObjectName("AcctExpAmount")
+            h.addWidget(value, 0, Qt.AlignmentFlag.AlignRight)
+            self.exp_list.addWidget(row)
+        if len(batches) > EXPIRE_ROWS:
+            self.exp_later.setText(f"…另有 {len(batches) - EXPIRE_ROWS} 批更晚到期")
+        else:
+            self.exp_later.setText("")
+        self.exp_checked.setText(
+            f"检查时间 {credits.clock_text(credit.batches_at)}" if credit.batches_at else ""
+        )
+
+
 class AccountsPage(HeadedPage):
     """账号清单 + 切换入口。"""
 
@@ -318,51 +590,42 @@ class AccountsPage(HeadedPage):
     rename_requested = Signal()
     open_dir_requested = Signal()
     add_requested = Signal()
+    checkin_requested = Signal()
+    refresh_credits_requested = Signal(str)   # 空串 = 全部账号
+    refresh_token_requested = Signal(str)
     align_requested = Signal()
     share_toggled = Signal(bool)
+    restore_accounts_requested = Signal()     # 把移出的账号请回来（只清偏好名单）
+    remove_account_requested = Signal(str)    # 移出账号页（不动任何数据）
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._infos: list[accounts_mod.AccountInfo] = []
-        self._cards: list[AccountCard] = []
+        self._rows: list[AccountRow] = []
+        # uid -> 最近一次只读数出来的可见会话数；重盘后由主窗口清空
+        self._counts: dict[str, int] = {}
+        # 整页只读一次的积分快照，行与详情共用
+        self._credits: dict[str, credits.Credit] = {}
         self._login_uid = ""
         self._view_uid = ""
         self._share = False
         self._unscanned: set[str] = set()
-        # uid -> 最近一次只读数出来的可见会话数；重盘后由主窗口清空
-        self._counts: dict[str, int] = {}
-        self._fitting = False
+        self._hidden_count = 0
         self._build()
 
     # ------------------------------------------------------------ 界面
     def _build(self) -> None:
         v = QVBoxLayout(self)
         v.setContentsMargins(CONTENT_PADDING, 16, CONTENT_PADDING, 20)
-        v.setSpacing(0)
-
-        # 面板按内容收高，不跟着视口拉成一大片白：留白落在 #F9FAFC 画布上。
-        # widgetResizable=False + 手动定宽，才能既保持圆角卡片的自然高度，
-        # 又在账号多、窗口矮时正常滚动。
-        self.scroll = QScrollArea()
-        self.scroll.setWidgetResizable(False)
-        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        pal = self.scroll.viewport().palette()
-        pal.setColor(QPalette.ColorRole.Window, QColor(BG_PAGE))
-        self.scroll.viewport().setAutoFillBackground(True)
-        self.scroll.viewport().setPalette(pal)
-        self.panel = QFrame()
-        self.panel.setObjectName("AccountPanel")
-        self.panel.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        pv = QVBoxLayout(self.panel)
-        pv.setContentsMargins(0, 0, 0, 0)
-        pv.setSpacing(0)
+        v.setSpacing(12)
 
         # ---- 工具栏：左摘要 + 右动作
-        bar = QWidget()
+        bar = QFrame()
+        bar.setObjectName("AcctToolbar")
+        bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self._toolbar = bar
         tools = QHBoxLayout(bar)
-        tools.setContentsMargins(24, 18, 24, 18)
+        tools.setContentsMargins(20, 12, 20, 12)
         tools.setSpacing(10)
         info = QLabel()
         info.setPixmap(icons.glyph("info", TEXT_MUTED, 16))
@@ -396,40 +659,112 @@ class AccountsPage(HeadedPage):
         self.btn_more.setMenu(menu)
         tools.addWidget(self.btn_more)
 
+        self.btn_checkin = QPushButton("  一键签到")
+        self.btn_checkin.setObjectName("AcctSecondary")
+        self.btn_checkin.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_checkin.setFixedHeight(40)
+        self.btn_checkin.setToolTip(
+            "覆盖账号页全部账号：能签的签，加密信封账号会列出并说明原因"
+        )
+        self.btn_checkin.clicked.connect(self.checkin_requested.emit)
+        tools.addWidget(self.btn_checkin)
+
+        self.btn_refresh_credits = QPushButton("  刷新积分")
+        self.btn_refresh_credits.setObjectName("AcctSecondary")
+        self.btn_refresh_credits.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_refresh_credits.setFixedHeight(40)
+        self.btn_refresh_credits.setToolTip(
+            "覆盖账号页全部账号：能刷的刷，加密信封账号会列出并说明原因"
+        )
+        # 工具栏是批量入口：传空串表示「全部账号」
+        self.btn_refresh_credits.clicked.connect(
+            lambda _checked=False: self.refresh_credits_requested.emit("")
+        )
+        tools.addWidget(self.btn_refresh_credits)
+
         self.btn_add = QPushButton("  添加账号")
         self.btn_add.setObjectName("AcctAdd")
         self.btn_add.setIcon(icons.glyph_icon("plus", "#FFFFFF", 14))
         self.btn_add.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_add.setFixedHeight(40)
-        self.btn_add.setToolTip("把另一个账号收进来：客户端登录过一次即可，或从其它工具的账号库导入")
+        self.btn_add.setToolTip(
+            "把另一个账号收进来：官方扫码登录，或从其它工具的账号库导入"
+        )
         self.btn_add.clicked.connect(self.add_requested.emit)
         tools.addWidget(self.btn_add)
-        pv.addWidget(bar)
-        pv.addWidget(_rule())
+        v.addWidget(bar)
 
-        # ---- 卡片区：两列自适应
-        self.cards_host = QWidget()
-        self.cards_layout = QGridLayout(self.cards_host)
-        self.cards_layout.setContentsMargins(24, 20, 24, 0)
-        self.cards_layout.setHorizontalSpacing(16)
-        self.cards_layout.setVerticalSpacing(16)
-        self.cards_layout.setColumnStretch(0, 1)
-        self.cards_layout.setColumnStretch(1, 1)
-        pv.addWidget(self.cards_host)
+        # ---- 内容：左列表 + 右详情
+        content = QHBoxLayout()
+        content.setSpacing(16)
 
-        self.lbl_empty = QLabel("还没有识别到账号")
+        self.list_pane = QFrame()
+        self.list_pane.setObjectName("AcctListPane")
+        self.list_pane.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.list_pane.setFixedWidth(LIST_WIDTH)
+        # 两栏必须等高：左栏不纵向拉伸的话，列表比详情短一截，看着像没对齐
+        self.list_pane.setSizePolicy(
+            QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding
+        )
+        lp = QVBoxLayout(self.list_pane)
+        lp.setContentsMargins(10, 10, 10, 10)
+        lp.setSpacing(0)
+
+        self.lbl_empty = QLabel("还没有识别到账号\n可以用右上角「添加账号」收一个")
         self.lbl_empty.setObjectName("AcctEmpty")
         self.lbl_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_empty.setVisible(False)
-        pv.addWidget(self.lbl_empty)
+        lp.addWidget(self.lbl_empty)
 
-        # ---- 面板内页脚
+        self.list_scroll = QScrollArea()
+        self.list_scroll.setWidgetResizable(True)
+        self.list_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.list_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.list_scroll.setStyleSheet(
+            "QScrollArea{background:transparent;border:none;}"
+        )
+        self.rows_host = QWidget()
+        self.rows_layout = QVBoxLayout(self.rows_host)
+        self.rows_layout.setContentsMargins(0, 0, 0, 0)
+        self.rows_layout.setSpacing(8)
+        self.list_scroll.setWidget(self.rows_host)
+        lp.addWidget(self.list_scroll, 1)
+        content.addWidget(self.list_pane, 0)
+
+        self.detail = AccountDetail()
+        self.detail.switch_requested.connect(self.switch_requested.emit)
+        self.detail.refresh_token_requested.connect(self.refresh_token_requested.emit)
+        self.detail.refresh_credits_requested.connect(self.refresh_credits_requested.emit)
+        self.detail.remove_requested.connect(self.remove_account_requested.emit)
+        self.detail_scroll = QScrollArea()
+        self.detail_scroll.setWidgetResizable(True)
+        self.detail_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.detail_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.detail_scroll.setStyleSheet(
+            "QScrollArea{background:transparent;border:none;}"
+        )
+        self.detail_scroll.setWidget(self.detail)
+        content.addWidget(self.detail_scroll, 1)
+        v.addLayout(content, 1)
+
+        # ---- 页脚：说明 + 已移出 N 个 · 恢复
         foot = QHBoxLayout()
-        foot.setContentsMargins(24, 16, 24, 24)
         foot.setSpacing(10)
-        self.lbl_foot = QLabel("切换账号会用该账号的数据重新扫描，原来的不会丢。")
+        self.lbl_foot = QLabel(
+            "「查看」只换筛选、不动登录身份；「移出账号」只是从本页隐藏，数据一条不动。"
+        )
         self.lbl_foot.setObjectName("AcctFoot")
         foot.addWidget(self.lbl_foot, 1)
+        self.btn_restore = QPushButton("")
+        self.btn_restore.setObjectName("AcctRestore")
+        self.btn_restore.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_restore.setFlat(True)
+        self.btn_restore.setVisible(False)
+        self.btn_restore.setToolTip(
+            "只把账号从账号页移出：凭据、会话、客户端数据都没有动，随时可以恢复"
+        )
+        self.btn_restore.clicked.connect(self.restore_accounts_requested.emit)
+        foot.addWidget(self.btn_restore, 0)
         self.lbl_share = QLabel("")
         self.lbl_share.setObjectName("HintLabel")
         self.lbl_share.setAlignment(
@@ -438,70 +773,7 @@ class AccountsPage(HeadedPage):
         # 开关收起时这行状态没有可点的入口，留着只会让人四处找那个开关
         self.lbl_share.setVisible(_SHOW_SHARE_OPTION)
         foot.addWidget(self.lbl_share)
-        pv.addLayout(foot)
-
-        self.scroll.setWidget(self.panel)
-        v.addWidget(self.scroll, 1)
-        self._fit_panel()
-
-    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt 命名
-        super().resizeEvent(event)
-        self._fit_panel()
-
-    def _panel_chrome(self) -> int:
-        """面板里「卡片之外」的固定开销：工具栏 + 分隔线 + 卡片上边距 + 页脚。
-
-        不能用 `panel.sizeHint() - 卡片高` 反推 —— QLayout 的 sizeHint 有缓存，
-        改完卡片固定高度再 activate() 仍可能读到旧值（实测恒为 432），
-        算出的开销会偏大 50 多像素，最后表现成「明明够放却出滚动条」。
-        这里改成各段真实尺寸相加，结果与缓存无关。
-        """
-        bar = getattr(self, "_toolbar", None)
-        bar_h = bar.sizeHint().height() if bar is not None else 78
-        foot_h = self.lbl_foot.sizeHint().height() if hasattr(self, "lbl_foot") else 17
-        return (
-            bar_h
-            + 1                                          # 工具栏下的 1px 分隔线
-            + self.cards_layout.contentsMargins().top()  # 卡片区上边距 20
-            + foot_h
-            + 16 + 24                                    # 页脚上下边距
-            + 2                                          # 面板边框
-        )
-
-    def _fit_panel(self) -> None:
-        """面板宽 = 视口宽，高 = 内容自然高；卡片高度随视口收放。
-
-        三条实测约束（少了任何一条都会回到「页脚看不见」）：
-        1. 固定开销按各段真实尺寸相加（`_panel_chrome`），不要读 sizeHint 差值；
-        2. 卡片高度 = 视口剩余高度倒推，夹在 [CARD_FLOOR, CARD_MAX_HEIGHT]；
-        3. 改卡片高度会再次触发布局，用 _fitting 挡住重入，再补一帧 QTimer。
-        """
-        scroll = getattr(self, "scroll", None)
-        panel = getattr(self, "panel", None)
-        if scroll is None or panel is None or self._fitting:
-            return
-        viewport = scroll.viewport()
-        width, vh = viewport.width(), viewport.height()
-        if width <= 0:
-            return
-        self._fitting = True
-        try:
-            panel.setFixedWidth(width)
-            rows = max(1, (len(self._cards) + 1) // 2)
-            gap = self.cards_layout.verticalSpacing()
-            chrome = self._panel_chrome()
-
-            if not self._cards:
-                panel.setFixedHeight(chrome + 96)
-                return
-
-            room = vh - PANEL_BOTTOM_GAP - chrome - (rows - 1) * gap
-            card_h = max(CARD_FLOOR, min(CARD_MAX_HEIGHT, room // rows))
-            for card in self._cards:
-                card.setFixedHeight(card_h)
-            panel.setFixedHeight(chrome + rows * card_h + (rows - 1) * gap)
-        finally:
-            self._fitting = False
+        v.addLayout(foot)
 
     # ------------------------------------------------------------ 数据
     def set_accounts(
@@ -511,14 +783,16 @@ class AccountsPage(HeadedPage):
         view_uid: str = "",
         share: bool = False,
         unscanned: set[str] | None = None,
+        hidden_count: int = 0,
     ) -> None:
         self._infos = list(infos)
         self._login_uid = login_uid or ""
         self._view_uid = view_uid or self._login_uid
         self._share = bool(share)
+        self._hidden_count = max(0, int(hidden_count or 0))
         # 这批 uid 尚未盘点：会话数不可知，必须显示「待盘点」而不是陈旧条数。
         self._unscanned = set(unscanned or ())
-        # 账号列表变了就丢掉已不在册的计数，避免拿旧账号的数字糊在新卡上
+        # 账号列表变了就丢掉已不在册的计数，避免拿旧账号的数字糊在新行上
         known = {i.uid for i in self._infos}
         self._counts = {u: n for u, n in self._counts.items() if u in known}
         self._act_share.blockSignals(True)
@@ -528,64 +802,91 @@ class AccountsPage(HeadedPage):
         self._refresh_texts()
 
     def _render(self) -> None:
-        while self.cards_layout.count():
-            item = self.cards_layout.takeAt(0)
-            w = item.widget()
-            if w is not None:
-                w.setParent(None)
-                w.deleteLater()
-        self._cards = []
-        for i, info in enumerate(self._infos):
-            card = AccountCard()
-            card.set_data(
+        _clear_layout(self.rows_layout)
+        self._rows = []
+        # 一次读盘，逐行分发：旧实现每张卡各读一遍 478KB 快照
+        self._credits = credits.read_credits()
+        for info in self._infos:
+            row = AccountRow()
+            row.set_data(
                 info,
+                self._credits.get(info.uid),
                 login=info.uid == self._login_uid,
+                viewing=info.uid == self._view_uid and info.uid != self._login_uid,
                 unscanned=info.uid in self._unscanned,
                 session_count=self._counts.get(info.uid),
             )
-            card.view_clicked.connect(self._select_view)
-            card.switch_requested.connect(self.switch_requested.emit)
-            self.cards_layout.addWidget(card, i // 2, i % 2)
-            self._cards.append(card)
-        self._update_viewing()
-        self.cards_host.setVisible(bool(self._infos))
+            row.view_clicked.connect(self._select_view)
+            row.switch_requested.connect(self.switch_requested.emit)
+            self.rows_layout.addWidget(row)
+            self._rows.append(row)
+        self.rows_layout.addStretch(1)
+
+        self.list_scroll.setVisible(bool(self._infos))
         self.lbl_empty.setVisible(not self._infos)
-        self._fit_panel()
-        QTimer.singleShot(0, self._fit_panel)
+        self._render_detail()
+        # _render_detail 可能因为「查看对象被移出」而改写 _view_uid，
+        # 行上的「查看中」徽标要跟着挪，不能停在已经不存在的账号上
+        self._update_viewing()
+
+    def _render_detail(self) -> None:
+        current = next((i for i in self._infos if i.uid == self._view_uid), None)
+        if current is None and self._infos:
+            # 右边空着、左边明明还有账号，是最容易让人以为「坏了」的画面：
+            # 查看对象消失时退回登录账号，登录账号也不在就退回第一行
+            fallback = self._login_uid or self._infos[0].uid
+            current = next(
+                (i for i in self._infos if i.uid == fallback), self._infos[0]
+            )
+            self._view_uid = current.uid
+        self.detail.set_data(
+            current,
+            self._credits.get(current.uid) if current is not None else None,
+            login=current is not None and current.uid == self._login_uid,
+            session_count=self._counts.get(current.uid) if current is not None else None,
+            unscanned=current is not None and current.uid in self._unscanned,
+        )
 
     def _update_viewing(self) -> None:
-        for card in self._cards:
-            card.set_viewing(
-                card.uid == self._view_uid and card.uid != self._login_uid
+        for row in self._rows:
+            row.set_viewing(
+                row.uid == self._view_uid and row.uid != self._login_uid
             )
 
     def _select_view(self, uid: str) -> None:
-        """点卡片空白处 = 只看这个账号的数据（无损）；登录身份不在这里改。"""
-        if uid and uid != self._view_uid:
-            self._view_uid = uid
-            self._update_viewing()
+        """点列表行 = 只看这个账号的数据（无损）；登录身份不在这里改。"""
+        if not uid:
+            return
+        moved = uid != self._view_uid
+        self._view_uid = uid
+        self._update_viewing()
+        self._render_detail()
+        if moved:
             self.view_requested.emit(uid)
 
     def apply_session_count(self, uid: str, count: int) -> None:
-        """把只读计数结果落到那张卡上，并记住它（页面重建时仍带得回来）。
+        """把只读计数结果落到那一行与详情上，并记住它（页面重建时仍带得回来）。
 
-        整张卡重刷而不是只改一格：数完之后「最近使用」还写着「待盘点」
-        会自相矛盾，三格必须由 `set_data` 一次算齐。
+        整行重刷而不是只改一格：数完之后 tooltip 还写着「待盘点」会自相矛盾。
         """
         num = max(0, int(count))
         self._counts[uid] = num
         info = next((i for i in self._infos if i.uid == uid), None)
         if info is None:
             return
-        for card in self._cards:
-            if card.uid == uid:
-                card.set_data(
+        for row in self._rows:
+            if row.uid == uid:
+                row.set_data(
                     info,
+                    self._credits.get(uid),
                     login=uid == self._login_uid,
+                    viewing=uid == self._view_uid and uid != self._login_uid,
                     unscanned=uid in self._unscanned,
                     session_count=num,
                 )
-                return
+                break
+        if uid == self._view_uid:
+            self._render_detail()
 
     def clear_session_counts(self) -> None:
         """盘点结果换了，旧的只读计数一律作废。"""
@@ -595,10 +896,10 @@ class AccountsPage(HeadedPage):
         return self._counts.get(uid)
 
     def _on_cell_clicked(self, row: int, _col: int = 0) -> None:
-        """旧表格口径的兼容入口：行号 → 卡片。"""
-        card = self.card(row)
-        if card is not None:
-            self._select_view(card.uid)
+        """旧表格口径的兼容入口：行号 → 账号行。"""
+        item = self.card(row)
+        if item is not None:
+            self._select_view(item.uid)
 
     def _refresh_texts(self) -> None:
         n = len(self._infos)
@@ -610,6 +911,25 @@ class AccountsPage(HeadedPage):
         )
         self.lbl_share.setText(f"共用同一份数据：{'开' if self._share else '关'}")
         self.btn_add.setEnabled(True)
+        self.btn_restore.setVisible(bool(self._hidden_count))
+        self.btn_restore.setText(
+            f"已移出 {self._hidden_count} 个 · 恢复" if self._hidden_count else ""
+        )
+
+    def set_network_busy(self, on: bool) -> None:
+        """联网任务进行中：签到 / 刷新积分 / 刷新 Token 一律置灰。
+
+        三个入口打的是同一批账号的同一批接口，允许同时点只会撞服务端的
+        「请求处理中」；那串文案对用户没有信息量，还容易被当成功能坏了。
+        """
+        busy = bool(on)
+        for btn in (
+            self.btn_checkin,
+            self.btn_refresh_credits,
+            self.detail.btn_refresh_credits,
+            self.detail.btn_refresh_token,
+        ):
+            btn.setEnabled(not busy)
 
     def _on_share_toggled(self, on: bool) -> None:
         self._share = bool(on)
@@ -629,10 +949,10 @@ class AccountsPage(HeadedPage):
         return list(self._infos)
 
     def count(self) -> int:
-        return len(self._cards)
+        return len(self._rows)
 
-    def card(self, row: int) -> AccountCard | None:
-        return self._cards[row] if 0 <= row < len(self._cards) else None
+    def card(self, row: int) -> AccountRow | None:
+        return self._rows[row] if 0 <= row < len(self._rows) else None
 
     def name_text(self, row: int) -> str:
         c = self.card(row)
@@ -640,28 +960,29 @@ class AccountsPage(HeadedPage):
 
     def uid_text(self, row: int) -> str:
         c = self.card(row)
-        return c.uid_label.text() if c is not None else ""
+        return c.uid if c is not None else ""
 
     def count_text(self, row: int) -> str:
         c = self.card(row)
-        return c.stat_vals[1].text() if c is not None else ""
+        if c is None:
+            return ""
+        n = self._counts.get(c.uid)
+        return f"{n} 条" if n is not None else ""
 
     def state_text(self, row: int) -> str:
         c = self.card(row)
-        return c.stat_vals[2].text() if c is not None else ""
+        return c.badge.text() if c is not None else ""
 
     def op_text(self, row: int) -> str:
-        """卡尾文案：「当前账号」或「切换账号」。给冒烟测试与无障碍读屏共用。"""
+        """行内按钮文案（固定「切换账号」）。给冒烟测试与读屏共用。"""
         c = self.card(row)
-        if c is None:
-            return ""
-        return "当前账号" if c.uid == self._login_uid else "切换账号"
+        return c.btn_switch.text() if c is not None else ""
 
     def view_at(self, row: int) -> None:
-        """模拟点第 row 张卡（不含按钮），用于自动化冒烟。"""
-        c = self.card(row)
-        if c is not None:
-            self._select_view(c.uid)
+        """模拟点第 row 行（不含按钮），用于自动化冒烟。"""
+        item = self.card(row)
+        if item is not None:
+            self._select_view(item.uid)
 
     def set_share(self, on: bool) -> None:
         """外部改了「共用同一份数据」（例如刚跑完对齐），把勾选状态同步过来。"""

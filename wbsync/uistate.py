@@ -158,6 +158,32 @@ def save_hidden(cids, base: str | os.PathLike[str] | None = None) -> None:
     _update({"hidden_sessions": sorted({str(c).strip() for c in cids if str(c).strip()})}, base)
 
 
+# ---------------------------------------------------------------- 移出的账号
+# 原型里的「删除账号」只承诺一件事：把这个账号**移出本工具账号页**。
+# 凭据库、会话库、账号目录、客户端侧边栏快照一律不动 —— 所以这里和
+# hidden_sessions 同一套模型：记下 uid，盘点后过滤，随时可恢复。
+# 真删凭据是另一件事（会让人再也切不回去），需要单独授权，不能顺手做进来。
+
+
+def load_hidden_accounts(base: str | os.PathLike[str] | None = None) -> set[str]:
+    """读回被移出账号页的 uid。缺失/损坏/类型不对一律当作「没有移出任何账号」。"""
+    uids = _read_all(base).get("hidden_accounts")
+    if not isinstance(uids, list):
+        return set()
+    return {str(u) for u in uids if str(u).strip()}
+
+
+def save_hidden_accounts(uids, base: str | os.PathLike[str] | None = None) -> None:
+    """整体替换移出名单（其余偏好原样保留）。
+
+    传空集合即「全部恢复」—— 与会话隐藏同理，不做增量接口，避免名单在两处各改一半。
+    """
+    _update(
+        {"hidden_accounts": sorted({str(u).strip() for u in uids if str(u).strip()})},
+        base,
+    )
+
+
 # ---------------------------------------------------------------- 窗口尺寸
 # 存的是**逻辑像素**的 (x, y, 宽, 高)。设计稿 1114×660 在 125% 缩放的笔记本上
 # 比屏幕还高，所以「用户调小过一次」这件事必须记住，否则每次启动都重演。

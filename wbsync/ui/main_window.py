@@ -682,7 +682,49 @@ def _backup_size(n: int) -> str:
     return f"{max(n // 1024, 1)} KB"
 
 
+def is_account_visible(uid: str, hidden: set[str], login_uid: str = "") -> bool:
+    """账号是否应该出现在账号页/下拉/签到名单里。
+
+    「移出账号页」只写名单、不删数据，所以判据只有一条：在名单里就不显示。
+    例外是当前登录账号 —— 它被移出后再从客户端登进来时，列表里没有它会
+    变成「当前登录的是谁」都看不出来，所以登录态永远优先于名单。
+    """
+    text = str(uid or "")
+    if not text:
+        return False
+    return text == str(login_uid or "") or text not in hidden
+
+
+def visible_account_uids(
+    uids: list[str], hidden: set[str], login_uid: str = ""
+) -> list[str]:
+    """按 is_account_visible 过滤，顺序保持不变（调用方已排好序）。"""
+    return [u for u in uids if is_account_visible(u, hidden, login_uid)]
+
+
+def checkin_headline(ok: int, already: int, attempted: int) -> str:
+    """一键签到的首行汇总：今日总数在前，本次新签 / 此前已签拆开说。
+
+    `already` 数的是「本次开始前今日就已签到、因此没有重复提交」的那批，
+    不是今日累计。早先写成「签到成功 4 个，今日已签到 0 个」，读者只会看到
+    两个数对不上（2026-12-06 的反馈），所以这里先给今日总数再分来源。
+    """
+    if ok and already:
+        return f"今日签到 {ok + already} 个：本次新签 {ok} 个，此前已签 {already} 个。"
+    if ok:
+        return f"本次新签 {ok} 个（今日此前没有已签账号）。"
+    if already:
+        return f"这 {already} 个账号今日已签到，本次没有重复提交。"
+    if attempted:
+        return "本次没有账号签到成功。"
+    return "本次没有任何账号能参与签到。"
+
+
 class MainWindow(QMainWindow):
+    checkin_finished = Signal(object)
+    refresh_credits_finished = Signal(object)
+    refresh_token_finished = Signal(object)
+
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle(f"{APP_NAME} · 会话与配置同步  v{__version__}")
@@ -708,6 +750,8 @@ class MainWindow(QMainWindow):
         except (OSError, ValueError):
             pass
         self._accounts: list[accounts_mod.AccountInfo] = []
+        # 同一时刻只允许一个联网任务（签到 / 刷新积分 / 刷新 Token）
+        self._net_busy = False
         self._bundle = None
         self._pkg = None
         self._worker: QThread | None = None
@@ -870,8 +914,13 @@ class MainWindow(QMainWindow):
         self.accounts_page.rename_requested.connect(self._rename_account)
         self.accounts_page.open_dir_requested.connect(self._open_data_dir)
         self.accounts_page.add_requested.connect(self._add_account)
+        self.accounts_page.checkin_requested.connect(self._run_checkin)
+        self.accounts_page.refresh_credits_requested.connect(self._run_refresh_credits)
+        self.accounts_page.refresh_token_requested.connect(self._run_refresh_token)
         self.accounts_page.align_requested.connect(self._open_align_dialog)
         self.accounts_page.share_toggled.connect(self._set_share_data)
+        self.accounts_page.restore_accounts_requested.connect(self._restore_accounts)
+        self.accounts_page.remove_account_requested.connect(self._hide_account)
         return self.accounts_page
 
     def _build_backup_page(self) -> QWidget:
@@ -1618,6 +1667,27 @@ class MainWindow(QMainWindow):
         self.header.set_account(main, meta)
         self._refresh_accounts_page()
 
+    # ------------------------------------------------------------ 联网任务互斥
+    def _begin_net_task(self, action: str) -> bool:
+        """同一时刻只允许一个联网任务，第二个直接就地拒绝。
+
+        签到、刷新积分、刷新 Token 打的是同一批账号的同一批接口，并发只会
+        让第二批撞上服务端的「请求处理中」。不做排队：用户看不到队列长度，
+        排在后面的任务会在几分钟后突然开始跑，比直接说「等上一个结束」更怪。
+        """
+        if self._net_busy:
+            QMessageBox.information(
+                self, action, "上一个联网操作还在进行，请等它结束再试。"
+            )
+            return False
+        self._net_busy = True
+        self.accounts_page.set_network_busy(True)
+        return True
+
+    def _end_net_task(self) -> None:
+        self._net_busy = False
+        self.accounts_page.set_network_busy(False)
+
     def _refresh_accounts_page(self) -> None:
         """把账号清单灌进「账号」页。没盘过就传空表 —— 页面自己显示空态。"""
         self.accounts_page.set_accounts(
@@ -1626,7 +1696,42 @@ class MainWindow(QMainWindow):
             view_uid=self._account_view_uid(),
             share=self._share_data,
             unscanned={a.uid for a in self._accounts if self._needs_rescan(a.uid)},
+            hidden_count=len(self._hidden_accounts()),
         )
+
+    # ------------------------------------------------------------ 移出账号页
+    def _hidden_accounts(self) -> set[str]:
+        """被移出账号页的 uid。
+
+        ★ 这是**展示偏好**，不是删除：凭据库、会话库、账号目录、客户端快照
+          一概不动，所以随时能恢复。真删数据是另一件事，别混进来。
+        """
+        return uistate.load_hidden_accounts()
+
+    def _hide_account(self, uid: str) -> None:
+        """把一个账号移出账号页（只写偏好名单）。当前登录账号不允许移出。"""
+        text = str(uid or "").strip()
+        if not text or text == self._account_login_uid():
+            return
+        hidden = self._hidden_accounts()
+        if text in hidden:
+            return
+        hidden.add(text)
+        uistate.save_hidden_accounts(hidden)
+        before = self._current_uid
+        self._rebuild_accounts()
+        # 移出的正好是正在查看的那个账号时，_rebuild_accounts 已把
+        # _current_uid 退到别的范围；会话列表必须跟着换，否则筛选还挂在
+        # 一个已经不在下拉里的 uid 上。
+        if self._current_uid != before:
+            self._apply_filter()
+
+    def _restore_accounts(self) -> None:
+        """把移出的账号全部请回来（只清偏好名单，不碰任何数据）。"""
+        if not self._hidden_accounts():
+            return
+        uistate.save_hidden_accounts(set())
+        self._rebuild_accounts()
 
     def _set_share_data(self, on: bool) -> None:
         """「让所有账号共用同一份数据」= 跑一次本机账号对齐。
@@ -1655,7 +1760,27 @@ class MainWindow(QMainWindow):
             self._open_align_dialog()
 
     def _add_account(self) -> None:
-        """添加账号：客户端登录过一次就能被收进来；也支持从别的工具导入凭据。"""
+        """添加账号：先选「官方扫码登录」还是「从其它工具导入」，再走对应流程。"""
+        box = QMessageBox(self)
+        box.setWindowTitle("添加账号")
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setText("怎么把另一个账号加进来")
+        box.setInformativeText(
+            "· 官方扫码登录：会打开官方登录页，登录成功后把明文凭据收进本机凭据库"
+            "（只在点击时联网）；\n"
+            "· 从其它工具导入：只读已装切换工具的本地账号库，不联网。"
+        )
+        btn_login = box.addButton("官方扫码登录", QMessageBox.ButtonRole.AcceptRole)
+        btn_import = box.addButton("从其它工具导入", QMessageBox.ButtonRole.ActionRole)
+        box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() is btn_login:
+            self._official_login()
+        elif box.clickedButton() is btn_import:
+            self._import_accounts()
+
+    def _import_accounts(self) -> None:
+        """从其它工具的账号库导入凭据（只读对方文件）。"""
         added = updated = 0
         skipped: list[str] = []
         try:
@@ -1678,12 +1803,247 @@ class MainWindow(QMainWindow):
         if skipped[:3]:
             lines.append("跳过：" + "、".join(skipped[:3]))
         box = QMessageBox(self)
-        box.setWindowTitle("添加账号")
+        box.setWindowTitle("从其它工具导入")
         box.setIcon(QMessageBox.Icon.Information)
-        box.setText("怎么把另一个账号加进来")
+        box.setText("导入结果")
         box.setInformativeText("\n".join(lines))
         box.exec()
         self._refresh(clear_cache=False)
+
+    def _official_login(self) -> None:
+        """官方扫码登录：浏览器打开官方页面，纯 QWidget 轮询识别后入凭据库。"""
+        from .official_login_dialog import OfficialLoginDialog
+
+        dialog = OfficialLoginDialog(self)
+        if dialog.start() and dialog.exec() and dialog.credential:
+            name = dialog.credential.get("nickname") or str(
+                dialog.credential.get("uid") or ""
+            )[:8]
+            QMessageBox.information(self, "官方登录", f"已收进账号：{name}")
+            self._refresh(clear_cache=False)
+
+    def _run_checkin(self) -> None:
+        """一键签到：后台串行执行，结束汇总，不阻塞界面。"""
+        import threading
+
+        from .. import checkin
+
+        targets = checkin.load_targets()
+        # 名单不依赖账号页是否已经渲染：直接取账号来源并集，避免盘点未完成时
+        # 少报账号（那正是「一键签到只签了一部分」的观感来源）。
+        from .. import accounts as accounts_mod
+
+        # 与账号页同一份过滤：移出的账号不该在后台被签到 —— 界面上看不见、
+        # 却天天自动签上，是最难解释的那种不一致。登录账号例外。
+        hidden = self._hidden_accounts()
+        login = self._account_login_uid()
+        targets = [t for t in targets if is_account_visible(t.uid, hidden, login)]
+        uids = visible_account_uids(
+            sorted(
+                set(accounts_mod.local_uids())
+                | {a.uid for a in getattr(self, "_accounts", []) if a.uid}
+            ),
+            hidden,
+            login,
+        )
+        names = {u: self._labels.name_of(u) for u in uids}
+        if not targets and not uids:
+            QMessageBox.information(
+                self,
+                "一键签到",
+                "本机没有可签到的账号。\n"
+                "可用「添加账号 → 官方扫码登录」补一个。",
+            )
+            return
+        if not self._begin_net_task("一键签到"):
+            return
+        self.accounts_page.btn_checkin.setEnabled(False)
+        self.accounts_page.btn_checkin.setText("  签到中…")
+        self.checkin_finished.connect(self._on_checkin_done)
+
+        def work() -> None:
+            try:
+                results = checkin.run_all(targets, all_uids=uids, names=names)
+            except Exception as exc:  # noqa: BLE001 - 后台线程异常必须回传界面
+                results = [checkin.Result("", "", "error", f"{type(exc).__name__}: {exc}")]
+            self.checkin_finished.emit(results)
+
+        try:
+            threading.Thread(target=work, daemon=True).start()
+        except RuntimeError as exc:  # 线程起不来时不能把界面留在「进行中」
+            self._end_net_task()
+            QMessageBox.warning(self, "一键签到", f"后台任务没能启动：{exc}")
+
+    def _on_checkin_done(self, results: list) -> None:
+        self._end_net_task()
+        self.accounts_page.btn_checkin.setEnabled(True)
+        self.accounts_page.btn_checkin.setText("  一键签到")
+        try:
+            self.checkin_finished.disconnect(self._on_checkin_done)
+        except (TypeError, RuntimeError):
+            pass
+        ok = sum(1 for r in results if r.status == "success")
+        already = sum(1 for r in results if r.status == "already")
+        failed = [(r.nickname or r.uid[:8], r.error) for r in results if r.status == "error"]
+        skipped = [r for r in results if r.status == "skipped"]
+        reward = sum(r.reward for r in results if r.status == "success" and r.reward)
+        attempted = ok + already + len(failed)
+        lines = []
+        # already 是「此前今日已签、本次没重复提交」，不是今日累计 —— 首行必须
+        # 先给今日总数，再把两个来源拆开，否则 4 个新签 + 0 个已签看着像矛盾。
+        lines.append(checkin_headline(ok, already, attempted))
+        if reward:
+            lines.append(f"本次获得 {reward:,.0f} 积分，可用余额已同步刷新。")
+        if skipped:
+            # 按原因归并，界面必须回答「为什么这个账号没签」
+            by_reason: dict[str, list[str]] = {}
+            for r in skipped:
+                reason = r.error or "原因未知"
+                by_reason.setdefault(reason, []).append(r.nickname or r.uid[:8])
+            lines.append(f"另有 {len(skipped)} 个账号未参与：")
+            for reason, who in by_reason.items():
+                lines.append(f"· {'、'.join(who)}：{reason}")
+        if failed:
+            lines.append("失败：" + "、".join(
+                f"{name}（{error[:40]}）" for name, error in failed[:3]
+            ))
+        QMessageBox.information(self, "一键签到", "\n".join(lines))
+        # 签到只改额度，卡片上的余额来自积分快照，必须重画才看得到新数字
+        self._refresh(clear_cache=False)
+
+    def _run_refresh_credits(self, uid: str = "") -> None:
+        """刷新积分：uid 空＝全部账号（工具栏），否则只刷这一个（详情面板）。
+
+        单账号走 `target_for`，拿不到明文凭据时不静默 —— `refresh_all` 的
+        `all_uids` 会补一条带原因的 skipped，弹窗里说明「为什么刷不了」。
+        """
+        import threading
+
+        from .. import accounts as accounts_mod
+        from .. import credits_refresh
+
+        # clicked/triggered 会塞 checked 之类的非字符串参数进来，一律当「全部」
+        if not isinstance(uid, str):
+            uid = ""
+        # 同签到：移出的账号不参与刷新积分，登录账号例外
+        hidden = self._hidden_accounts()
+        login = self._account_login_uid()
+        if uid:
+            one = credits_refresh.target_for(uid)
+            targets = [one] if one is not None else []
+        else:
+            targets = credits_refresh.load_targets()
+        targets = [t for t in targets if is_account_visible(t[0], hidden, login)]
+        if uid:
+            uids = [uid] if is_account_visible(uid, hidden, login) else []
+        else:
+            uids = visible_account_uids(
+                sorted(
+                    set(accounts_mod.local_uids())
+                    | {a.uid for a in getattr(self, "_accounts", []) if a.uid}
+                ),
+                hidden,
+                login,
+            )
+        names = {u: self._labels.name_of(u) for u in uids}
+        if not targets and not uids:
+            QMessageBox.information(
+                self, "刷新积分",
+                "本机没有可刷新积分的账号。\n"
+                "可用「添加账号 → 官方扫码登录」补一个。",
+            )
+            return
+        if not self._begin_net_task("刷新积分"):
+            return
+        self.accounts_page.btn_refresh_credits.setEnabled(False)
+        self.accounts_page.btn_refresh_credits.setText("  刷新中…")
+        self.refresh_credits_finished.connect(self._on_refresh_credits_done)
+
+        def work() -> None:
+            try:
+                results = credits_refresh.refresh_all(
+                    targets, all_uids=uids, names=names
+                )
+            except Exception as exc:  # noqa: BLE001
+                results = [credits_refresh.CreditResult(
+                    "", "", "error", message=f"{type(exc).__name__}: {exc}"
+                )]
+            self.refresh_credits_finished.emit(results)
+
+        try:
+            threading.Thread(target=work, daemon=True).start()
+        except RuntimeError as exc:  # 线程起不来时不能把界面留在「进行中」
+            self._end_net_task()
+            QMessageBox.warning(self, "刷新积分", f"后台任务没能启动：{exc}")
+
+    def _on_refresh_credits_done(self, results: list) -> None:
+        self._end_net_task()
+        self.accounts_page.btn_refresh_credits.setEnabled(True)
+        self.accounts_page.btn_refresh_credits.setText("  刷新积分")
+        try:
+            self.refresh_credits_finished.disconnect(self._on_refresh_credits_done)
+        except (TypeError, RuntimeError):
+            pass
+        ok = [r for r in results if r.status == "success"]
+        skipped = [r for r in results if r.status == "skipped"]
+        failed = [r for r in results if r.status == "error"]
+        lines = []
+        if ok:
+            lines.append(f"已刷新 {len(ok)} 个账号的积分。")
+        else:
+            lines.append("本次没有任何账号能刷新积分。")
+        if skipped:
+            by_reason: dict[str, list[str]] = {}
+            for r in skipped:
+                by_reason.setdefault(r.message or "原因未知", []).append(
+                    r.nickname or r.uid[:8]
+                )
+            lines.append(f"另有 {len(skipped)} 个账号未刷新：")
+            for reason, who in by_reason.items():
+                lines.append(f"· {'、'.join(who)}：{reason}")
+        for r in failed[:3]:
+            lines.append(f"失败：{r.nickname or r.uid[:8]}（{r.message[:40]}）")
+        QMessageBox.information(self, "刷新积分", "\n".join(lines))
+        self._refresh(clear_cache=False)
+
+    def _run_refresh_token(self, uid: str) -> None:
+        """单账号刷新 token：后台执行，结束汇总。"""
+        import threading
+
+        from .. import tokenrefresh
+
+        if not self._begin_net_task("刷新 Token"):
+            return
+        self.refresh_token_finished.connect(self._on_refresh_token_done)
+
+        def work() -> None:
+            try:
+                result = tokenrefresh.refresh_one(uid)
+            except Exception as exc:  # noqa: BLE001
+                result = tokenrefresh.RefreshResult(
+                    uid, "error", f"{type(exc).__name__}: {exc}"
+                )
+            self.refresh_token_finished.emit(result)
+
+        try:
+            threading.Thread(target=work, daemon=True).start()
+        except RuntimeError as exc:  # 线程起不来时不能把界面留在「进行中」
+            self._end_net_task()
+            QMessageBox.warning(self, "刷新 Token", f"后台任务没能启动：{exc}")
+
+    def _on_refresh_token_done(self, result) -> None:
+        self._end_net_task()
+        try:
+            self.refresh_token_finished.disconnect(self._on_refresh_token_done)
+        except (TypeError, RuntimeError):
+            pass
+        if result.status == "success":
+            QMessageBox.information(self, "刷新 Token", "登录态已续期。")
+            self._refresh(clear_cache=False)
+        elif result.status == "skipped":
+            QMessageBox.information(self, "刷新 Token", result.message)
+        else:
+            QMessageBox.warning(self, "刷新 Token", result.message or "刷新失败")
 
     # ============================================================ 概览
     def _refresh_overview(self) -> None:
@@ -1850,7 +2210,12 @@ class MainWindow(QMainWindow):
             sorted({r.user_id for r in inv.records if r.user_id})
         )
         sources = accounts_mod.local_uids(extra=db_uids)
-        uids = list(sources)
+        # 「移出账号页」在这里生效：账号页、下拉、顶部胶囊、概览卡都从
+        # self._accounts 派生，一处过滤即可全盘一致，不会出现「卡片没了、
+        # 下拉还在」的孤岛。登录账号例外（见 is_account_visible）。
+        hidden = self._hidden_accounts()
+        uids = visible_account_uids(list(sources), hidden, self._account_login_uid())
+        sources = {u: sources[u] for u in uids}
         # 只在认证文件里出现、别处都没有 → 本机确实没有它的数据。
         # 这类账号要在界面上说「本机暂无数据」，不能和「还没盘点」混着报 0 条。
         # （判定结果存进 AccountInfo.has_local_data，界面只认那一个字段。）
@@ -1918,8 +2283,13 @@ class MainWindow(QMainWindow):
             fallback = self._labels.primary_uid or (
                 self._accounts[0].uid if self._accounts else ALL_ACCOUNTS
             )
+            idx = self.cmb_account.findData(fallback)
+            if idx < 0:
+                # primary_uid 也可能被移出账号页：此时下拉里并没有它，
+                # 不能把 _current_uid 留着指向一个看不见的账号
+                fallback = ALL_ACCOUNTS
+                idx = 0
             self._current_uid = fallback
-            idx = max(self.cmb_account.findData(fallback), 0)
         self.cmb_account.setCurrentIndex(idx)
         self.cmb_account.blockSignals(False)
 

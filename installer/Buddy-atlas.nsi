@@ -288,10 +288,13 @@ Section "Buddy-atlas 程序" SecMain
     RMDir "$OrigDir"
   ${EndIf}
 
-  ; 开始菜单
+  ; 开始菜单：只放主程序一个快捷方式。
+  ; 卸载入口由「设置 → 应用」（注册表卸载项）提供，不再单独建「卸载」快捷方式；
+  ; 下面那行 Delete 是给老版本升级用的 —— 早期版本建过的 lnk 得顺手清掉，
+  ; 否则不创建不生效，用户升级后仍会在开始菜单里看到它。
   CreateDirectory "$SMPROGRAMS\${APP_NAME}"
   CreateShortCut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
-  CreateShortCut "$SMPROGRAMS\${APP_NAME}\卸载 ${APP_NAME}.lnk" "$INSTDIR\uninstall.exe" "" "$INSTDIR\uninstall.exe" 0
+  Delete "$SMPROGRAMS\${APP_NAME}\卸载 ${APP_NAME}.lnk"
 
   ; 桌面快捷方式：静默安装时在此创建，图形界面由完成页勾选框创建
   ${If} $WantDesktopIcon == "1"
@@ -351,6 +354,7 @@ Section "Uninstall"
 
   Delete "$DESKTOP\${APP_NAME}.lnk"
   Delete "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk"
+  ; 新版本已不再创建「卸载」快捷方式，这行只用于清掉老安装留下的那个 lnk
   Delete "$SMPROGRAMS\${APP_NAME}\卸载 ${APP_NAME}.lnk"
   RMDir "$SMPROGRAMS\${APP_NAME}"
   RMDir "$INSTDIR"

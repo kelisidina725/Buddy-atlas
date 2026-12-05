@@ -51,10 +51,12 @@ EXTERNAL_STORE = Path(".buddy-switch") / "accounts.json"
 
 SOURCE_CLIENT = "client"
 SOURCE_EXTERNAL = "buddy-switch"
+SOURCE_OAUTH = "oauth"
 
 _SOURCE_TEXT = {
     SOURCE_CLIENT: "客户端采集",
     SOURCE_EXTERNAL: "从其它工具导入",
+    SOURCE_OAUTH: "官方扫码登录",
 }
 
 

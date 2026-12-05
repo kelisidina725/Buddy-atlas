@@ -185,6 +185,16 @@ def _run_selftest() -> int:
         lines.append(_memorymerge.selftest_line())
         lines.append(_switch.selftest_line())
 
+        # 官方登录与一键签到：产物级自检要能证明这两个后台模块被打进 exe
+        from wbsync import checkin as _checkin
+        from wbsync import credits_refresh as _credits_refresh
+        from wbsync import official_login as _official_login
+        from wbsync import tokenrefresh as _tokenrefresh
+
+        lines.append(_official_login.selftest_line())
+        lines.append(_checkin.selftest_line())
+        lines.append(_credits_refresh.selftest_line())
+        lines.append(_tokenrefresh.selftest_line())
         from wbsync import memory_pack as _memory_pack
 
         lines.append(_memory_pack.selftest_line())
@@ -270,7 +280,7 @@ def _run_selftest() -> int:
         from wbsync.ui import align_dialog as _align_dialog
 
         lines.append(
-            f"ui: 账号页卡片式（两列自适应）/ 对齐页 "
+            f"ui: 账号页 列表+详情 / 对齐页 "
             f"{'样式就绪' if not _align_dialog.align_qss() else '样式缺失'}"
         )
 
@@ -355,6 +365,18 @@ def _run_selftest() -> int:
         probe.close()
         lines.append("qt: 平台插件加载正常")
 
+        # tooltip 延迟只在 install 之后才改，源码级自检要真验一次返回值：
+        # 代理样式没装上时界面一切正常，只有「hover 半天不出来」这一个症状。
+        from PySide6.QtWidgets import QStyle as _QStyle
+
+        from wbsync.ui.theme import install_fast_tooltips as _fast_tips
+
+        _fast_tips()
+        _wake = app.style().styleHint(_QStyle.StyleHint.SH_ToolTip_WakeUpDelay)
+        if _wake > 400:
+            raise RuntimeError(f"tooltip 唤醒延迟没生效：{_wake} ms")
+        lines.append(f"ui: tooltip 唤醒延迟 {_wake} ms")
+
         from wbsync.ui.config_dialog import ConfigSyncDialog
         from wbsync.ui.main_window import MainWindow
 
@@ -365,6 +387,104 @@ def _run_selftest() -> int:
             _time.sleep(0.05)
         app.processEvents()
         lines.append(f"ui: 主界面 {win.table.rowCount()} 行，导航 {win.pages.count()} 页")
+
+        # 签到汇总的口径要能被自检看见：「本次新签 4 / 此前已签 0」不能读成
+        # 「今日总数为 0」，所以拿三种组合真跑一遍函数，而不是只看它存在。
+        from wbsync.ui.main_window import checkin_headline as _ci_head
+
+        if not _ci_head(4, 0, 4).startswith("本次新签 4 个"):
+            raise RuntimeError(f"签到汇总文案异常：{_ci_head(4, 0, 4)}")
+        if "今日签到 6 个" not in _ci_head(4, 2, 6):
+            raise RuntimeError(f"签到汇总文案异常：{_ci_head(4, 2, 6)}")
+        if "今日已签到" not in _ci_head(0, 3, 3):
+            raise RuntimeError(f"签到汇总文案异常：{_ci_head(0, 3, 3)}")
+        lines.append("ui: 签到汇总三种口径就绪")
+
+        # 「移出账号页」只是偏好名单：必须能写、能读、能合并、能清空。
+        # 用临时 base 跑，绝不能让自检动到用户真实的账号列表。
+        import tempfile as _tempfile
+
+        from wbsync import uistate as _uistate
+
+        with _tempfile.TemporaryDirectory() as _tmp_dir:
+            _uistate.save_hidden_accounts({"u-a", "u-b"}, base=_tmp_dir)
+            if _uistate.load_hidden_accounts(base=_tmp_dir) != {"u-a", "u-b"}:
+                raise RuntimeError("移出账号名单写读不一致")
+            # 名单和别的偏好共用一份文件，按 key 合并写，不能互相抹掉
+            _uistate.save_share_data(True, base=_tmp_dir)
+            _uistate.save_hidden_accounts({"u-a"}, base=_tmp_dir)
+            if not _uistate.load_share_data(base=_tmp_dir):
+                raise RuntimeError("移出账号名单覆盖了其它偏好")
+            _uistate.save_hidden_accounts(set(), base=_tmp_dir)
+            if _uistate.load_hidden_accounts(base=_tmp_dir):
+                raise RuntimeError("移出账号名单无法清空")
+
+        from wbsync.ui.main_window import visible_account_uids as _vis_uids
+
+        if _vis_uids(["a", "b"], {"b"}, "a") != ["a"]:
+            raise RuntimeError("移出的账号没有被剔除")
+        if _vis_uids(["a", "b"], {"b"}, "b") != ["a", "b"]:
+            raise RuntimeError("登录账号被误剔除")
+        lines.append("ui: 移出账号 名单往返 / 过滤 / 恢复 就绪")
+
+        # 页脚入口是「移出」唯一的回头路，必须随隐藏数出现/消失。
+        # 用独立页面实例验，不动主窗口里正在显示的那一份。
+        from wbsync.accounts import AccountInfo as _AcctInfo
+        from wbsync.ui.accounts_page import AccountDetail as _AcctDetail
+        from wbsync.ui.accounts_page import AccountsPage as _AcctPageProbe
+
+        probe_page = _AcctPageProbe()
+        probe_page.set_accounts([], hidden_count=2)
+        if probe_page.btn_restore.isHidden() or "2 个" not in probe_page.btn_restore.text():
+            raise RuntimeError("移出账号的恢复入口没显示")
+        probe_page.set_accounts([], hidden_count=0)
+        if not probe_page.btn_restore.isHidden():
+            raise RuntimeError("没有移出账号时仍显示恢复入口")
+
+        # 左列表 + 右详情是这一版的骨架：详情面板漏发布时，只有用户点开
+        # 账号页那一刻才暴露，所以这里真建一行、真走一次空态
+        if not isinstance(probe_page.detail, _AcctDetail):
+            raise RuntimeError("账号页缺少详情面板")
+        probe_page.detail.set_data(None, None)
+        if probe_page.detail.lbl_empty.isHidden() or not probe_page.detail.body.isHidden():
+            raise RuntimeError("详情面板的空态没生效")
+        probe_page.set_accounts(
+            [_AcctInfo("u-probe", "自检账号", "u-probe", False)], login_uid="u-probe"
+        )
+        if probe_page.count() != 1:
+            raise RuntimeError(f"账号列表行数异常：{probe_page.count()}")
+        if probe_page.card(0).badge.text() != "当前账号":
+            raise RuntimeError("登录账号的徽标没出现")
+        lines.append("ui: 账号页 列表 + 详情 + 空态 就绪")
+        probe_page.set_accounts([], hidden_count=0)
+
+        # 节流与互斥：只验规则，不发请求。这三个按钮是「联网任务进行中
+        # 一律置灰」的唯一入口，漏一个就会出现「这边灰了那边还能点」。
+        from wbsync import checkin as _checkin
+        from wbsync import credits_refresh as _credits_net
+
+        if _checkin.PAUSE_BETWEEN < 0.2 or _credits_net.PAUSE_BETWEEN < 0.2:
+            raise RuntimeError("账号间节流间隔被调得过小")
+        if not _checkin.is_busy_reply({"message": "请求处理中，请勿重复操作"}):
+            raise RuntimeError("「请勿重复操作」没被识别为忙时应答")
+        if _checkin.is_busy_reply({"code": 0, "data": {}}):
+            raise RuntimeError("正常应答被误判为忙时")
+        net_buttons = (
+            probe_page.btn_checkin,
+            probe_page.btn_refresh_credits,
+            probe_page.detail.btn_refresh_credits,
+            probe_page.detail.btn_refresh_token,
+        )
+        probe_page.set_network_busy(True)
+        if any(b.isEnabled() for b in net_buttons):
+            raise RuntimeError("联网任务进行中仍有按钮可点")
+        probe_page.set_network_busy(False)
+        if not all(b.isEnabled() for b in net_buttons):
+            raise RuntimeError("联网任务结束后按钮没恢复")
+        lines.append("ui: 联网任务互斥 / 忙时识别 / 节流间隔 就绪")
+
+        probe_page.deleteLater()
+        lines.append("ui: 移出账号 页脚恢复入口 就绪")
         lines.append(
             f"ui: 会话列表 {win.card_view.group_count} 组 / {len(win.card_view._cards)} 行"
         )
@@ -465,7 +585,7 @@ def main() -> int:
 
     from wbsync.ui import icons
     from wbsync.ui.main_window import APP_NAME, MainWindow
-    from wbsync.ui.theme import app_qss
+    from wbsync.ui.theme import app_qss, install_fast_tooltips
 
     _set_taskbar_identity()
 
@@ -476,6 +596,7 @@ def main() -> int:
     app.setApplicationName(APP_NAME)
     app.setApplicationVersion(__version__)
     app.setStyleSheet(app_qss())  # 全局样式，对话框一并生效
+    install_fast_tooltips()  # Qt 默认 700ms 才弹 tooltip，账号卡上的积分明细等不起
     win = MainWindow()
     win.show()
     return app.exec()

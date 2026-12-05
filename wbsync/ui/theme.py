@@ -96,6 +96,37 @@ CARD_MIN_WIDTH = 286
 CARD_GAP = 12
 
 
+# ---------------------------------------------------------------- tooltip 延迟
+
+TOOLTIP_WAKEUP_MS = 250
+
+
+def install_fast_tooltips(delay_ms: int = TOOLTIP_WAKEUP_MS) -> None:
+    """把全局 tooltip 唤醒延迟从 Qt 的 700ms 压到 250ms。
+
+    Qt 没有公开的 setter，`SH_ToolTip_WakeUpDelay` 只能通过 QProxyStyle 覆盖
+    `styleHint` 改返回值。窗口里「积分」格挂着逐批到期明细，700ms 的等待在
+    鼠标上体感就是「hover 半天不出来」，所以这里统一调快，而不是只管一个控件。
+
+    基样式直接用当前 app.style()，两者同一份实现，换 style 不会改观感；
+    用 property 做幂等，自检里重复调用不会套第二层代理。
+    """
+    from PySide6.QtWidgets import QApplication, QProxyStyle, QStyle
+
+    app = QApplication.instance()
+    if app is None or app.property("wbsyncFastTooltip"):
+        return
+
+    class _FastToolTipStyle(QProxyStyle):
+        def styleHint(self, hint, option=None, widget=None, returnData=None):  # noqa: N802 - Qt 命名
+            if hint == QStyle.StyleHint.SH_ToolTip_WakeUpDelay:
+                return delay_ms
+            return super().styleHint(hint, option, widget, returnData)
+
+    app.setStyle(_FastToolTipStyle(app.style()))
+    app.setProperty("wbsyncFastTooltip", True)
+
+
 def app_qss() -> str:
     """全局样式表。"""
     return f"""
@@ -1176,78 +1207,214 @@ QLabel#PillMuted {{
     font-size: 11px;
 }}
 
-/* ---- 账号页（C 端参考图）：外层面板 + 每账号一张卡 ---- */
-QFrame#AccountPanel {{
+/* ---- 账号页（原型 v2）：工具栏 + 左列表 + 右详情 ---- */
+QFrame#AcctToolbar {{
     background: {BG_CARD};
     border: 1px solid {CARD_BORDER};
     border-radius: 12px;
 }}
-QFrame#AccountCard, QFrame#AccountCardActive {{
-    background: {BG_CARD};
+QFrame#AcctListPane {{
+    background: {BG_FIELD};
     border: 1px solid {CARD_BORDER};
     border-radius: 12px;
 }}
-QFrame#AccountCardActive {{
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {ACTIVE_CARD_BG}, stop:1 #FFFFFF);
+QFrame#AccountRow, QFrame#AccountRowActive {{
+    background: {BG_CARD};
+    border: 1px solid {CARD_BORDER};
+    border-radius: 10px;
+}}
+QFrame#AccountRow:hover {{
+    border-color: {PRIMARY};
+}}
+QFrame#AccountRowActive {{
+    background: {ACTIVE_CARD_BG};
     border: 1px solid {ACTIVE_CARD_BORDER};
 }}
-QFrame#AccountRule {{
-    background: #EEF1F4;
-    border: none;
-    max-height: 1px;
-    min-height: 1px;
-}}
-QFrame#AccountRuleActive {{
-    background: #DCEFE3;
-    border: none;
-    max-height: 1px;
-    min-height: 1px;
-}}
-QLabel#AcctSummary {{
+QLabel#RowName {{
     font-size: 14px;
+    font-weight: 600;
+    color: {TEXT_PRIMARY};
+    background: transparent;
+}}
+QLabel#RowPoints {{
+    font-size: 12px;
     color: {TEXT_SECONDARY};
     background: transparent;
 }}
-QLabel#AcctName {{
-    font-size: 20px;
+QLabel#RowBadge {{
+    background: {PRIMARY_SOFT};
+    color: {PRIMARY_TEXT};
+    border-radius: 999px;
+    padding: 2px 8px;
+    font-size: 11px;
+}}
+QLabel#RowBadgeIdle {{
+    background: {BG_HOVER};
+    color: {TEXT_SECONDARY};
+    border-radius: 999px;
+    padding: 2px 8px;
+    font-size: 11px;
+}}
+QPushButton#RowSwitch {{
+    background: {BG_CARD};
+    border: 1px solid {PRIMARY};
+    color: {PRIMARY_TEXT};
+    border-radius: 999px;
+    padding: 0 12px;
+    font-size: 12px;
+}}
+QPushButton#RowSwitch:hover {{
+    background: {PRIMARY_TINT};
+}}
+QPushButton#RowSwitch:disabled {{
+    border-color: {BORDER_STRONG};
+    color: {TEXT_TERTIARY};
+    background: {BG_HOVER};
+}}
+QFrame#AcctDetail {{
+    background: {BG_CARD};
+    border: 1px solid {CARD_BORDER};
+    border-radius: 12px;
+}}
+QLabel#AcctDetailName {{
+    font-size: 18px;
     font-weight: 700;
     color: {TEXT_PRIMARY};
     background: transparent;
 }}
-QLabel#AcctId {{
-    font-size: 13px;
-    color: #6B7280;
-    font-family: {TABULAR};
-    background: transparent;
-}}
-QLabel#AcctBadge {{
-    background: {GREEN_BRIGHT};
-    color: #FFFFFF;
-    border-radius: 6px;
-    padding: 4px 10px;
+QLabel#AcctDetailSub {{
     font-size: 12px;
-    font-weight: 600;
-}}
-QLabel#StatKey {{
-    font-size: 13px;
     color: {TEXT_MUTED};
     background: transparent;
 }}
-QLabel#StatVal {{
-    font-size: 15px;
+QFrame#AcctPoints {{
+    background: {BG_CARD};
+    border: 1px solid {CARD_BORDER};
+    border-radius: 10px;
+}}
+QLabel#AcctTotalCaption {{
+    font-size: 12px;
+    color: {TEXT_MUTED};
+    background: transparent;
+}}
+QLabel#AcctTotal {{
+    font-size: 30px;
+    font-weight: 700;
+    color: {TEXT_PRIMARY};
+    background: transparent;
+}}
+QLabel#AcctExpTitle {{
+    font-size: 14px;
     font-weight: 600;
     color: {TEXT_PRIMARY};
     background: transparent;
 }}
-QLabel#StatValMuted {{
-    font-size: 15px;
+QLabel#AcctExpSub {{
+    font-size: 12px;
     color: {TEXT_MUTED};
+    background: transparent;
+}}
+QLabel#AcctExpRow {{
+    font-size: 13px;
+    color: {TEXT_SECONDARY};
+    background: transparent;
+    font-family: {TABULAR};
+}}
+QLabel#AcctExpAmount {{
+    font-size: 13px;
+    font-weight: 600;
+    color: {TEXT_PRIMARY};
+    background: transparent;
+    font-family: {TABULAR};
+}}
+QLabel#AcctExpFoot, QLabel#AcctExpChecked {{
+    font-size: 12px;
+    color: {TEXT_MUTED};
+    background: transparent;
+}}
+QLabel#AcctExpChecked {{
+    color: {PRIMARY_TEXT};
+}}
+QPushButton#AcctPrimary {{
+    background: {PRIMARY};
+    border: 1px solid {PRIMARY};
+    color: #FFFFFF;
+    border-radius: 9px;
+    font-size: 13px;
+}}
+QPushButton#AcctPrimary:hover {{
+    background: {PRIMARY_HOVER};
+    border-color: {PRIMARY_HOVER};
+}}
+QPushButton#AcctPrimary:disabled {{
+    background: {BG_HOVER};
+    border-color: {CARD_BORDER};
+    color: {TEXT_TERTIARY};
+}}
+QFrame#AcctDanger {{
+    background: transparent;
+    border-top: 1px solid {CARD_BORDER};
+    border-radius: 0;
+}}
+QLabel#AcctDangerTitle {{
+    font-size: 13px;
+    font-weight: 600;
+    color: {DANGER};
+    background: transparent;
+}}
+QLabel#AcctDangerDesc {{
+    font-size: 12px;
+    color: {TEXT_MUTED};
+    background: transparent;
+}}
+QPushButton#AcctRemove {{
+    background: {BG_CARD};
+    border: 1px solid {DANGER};
+    color: {DANGER};
+    border-radius: 9px;
+    padding: 0 14px;
+    font-size: 13px;
+}}
+QPushButton#AcctRemove:hover {{
+    background: {DANGER_SOFT};
+}}
+QPushButton#AcctRemove:disabled {{
+    border-color: {CARD_BORDER};
+    color: {TEXT_TERTIARY};
+    background: {BG_HOVER};
+}}
+QFrame#AcctConfirm {{
+    background: {DANGER_SOFT};
+    border: 1px solid #F5C2BC;
+    border-radius: 10px;
+}}
+QLabel#AcctConfirmText {{
+    font-size: 12px;
+    color: {TEXT_PRIMARY};
+    background: transparent;
+}}
+/* ---- 账号页旧版卡片样式已随「列表 + 详情」改版下线，只留仍在用的公共项 ---- */
+QLabel#AcctSummary {{
+    font-size: 14px;
+    color: {TEXT_SECONDARY};
     background: transparent;
 }}
 QLabel#AcctFoot {{
     font-size: 13px;
     color: {TEXT_MUTED};
     background: transparent;
+}}
+QPushButton#AcctRestore {{
+    background: transparent;
+    border: none;
+    color: {PRIMARY_HOVER};
+    font-size: 13px;
+    padding: 0 6px;
+}}
+QPushButton#AcctRestore:hover {{
+    color: {PRIMARY};
+    background: {PRIMARY_TINT};
+    border-radius: 6px;
 }}
 QLabel#AcctEmpty {{
     font-size: 13px;
@@ -1269,26 +1436,18 @@ QPushButton#AcctAdd:hover {{
     background: {PRIMARY_HOVER};
     border-color: {PRIMARY_HOVER};
 }}
-QPushButton#AcctSwitch {{
+QPushButton#AcctSecondary {{
     background: {BG_CARD};
-    border: 1px solid {PRIMARY};
+    border: 1px solid {BORDER};
     border-radius: 8px;
-    color: {PRIMARY_TEXT};
-    font-size: 14px;
-    padding: 8px 18px;
-    min-height: 38px;
+    color: {TEXT_PRIMARY};
+    font-size: 13px;
+    padding: 0 14px;
+    min-height: 40px;
 }}
-QPushButton#AcctSwitch:hover {{
-    background: {PRIMARY_SOFT};
-}}
-QPushButton#AcctCurrent {{
-    background: #F1F3F5;
-    border: 1px solid #E7EAEE;
-    border-radius: 8px;
-    color: {TEXT_TERTIARY};
-    font-size: 14px;
-    padding: 8px 18px;
-    min-height: 38px;
+QPushButton#AcctSecondary:hover {{
+    background: {BG_HOVER};
+    border-color: {PRIMARY};
 }}
 
 /* ---- 菜单 ---- */
