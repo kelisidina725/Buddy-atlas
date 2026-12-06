@@ -75,10 +75,10 @@ _SHOW_SHARE_OPTION = False
 # 逻辑、模块与 align_requested 信号接线全部保留，改回 True 即恢复入口。
 _SHOW_ALIGN_OPTION = False
 
-AVATAR_SIZE = 40
-ROW_HEIGHT = 72
-DETAIL_AVATAR = 52
-LIST_WIDTH = 320
+AVATAR_SIZE = 42
+ROW_HEIGHT = 100
+DETAIL_AVATAR = 50
+LIST_WIDTH = 372
 EXPIRE_ROWS = 7
 
 
@@ -119,79 +119,116 @@ class AccountRow(QFrame):
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
-        h = QHBoxLayout(self)
-        h.setContentsMargins(12, 10, 12, 10)
-        h.setSpacing(12)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(12, 10, 12, 10)
+        outer.setSpacing(6)
 
+        top = QHBoxLayout()
+        top.setSpacing(12)
         self.avatar = QLabel()
         self.avatar.setFixedSize(AVATAR_SIZE, AVATAR_SIZE)
         self.avatar.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        h.addWidget(self.avatar, 0, Qt.AlignmentFlag.AlignVCenter)
+        top.addWidget(self.avatar, 0, Qt.AlignmentFlag.AlignVCenter)
 
         info = QVBoxLayout()
         info.setSpacing(3)
         info.setContentsMargins(0, 0, 0, 0)
+        name_row = QHBoxLayout()
+        name_row.setSpacing(8)
         self.name = QLabel()
         self.name.setObjectName("RowName")
-        info.addWidget(self.name)
+        name_row.addWidget(self.name, 0, Qt.AlignmentFlag.AlignVCenter)
+        # 徽标跟在名字后面：设计稿里「当前账号 / 仅查看」是身份的一部分
+        self.badge = QLabel("")
+        self.badge.setObjectName("RowBadge")
+        self.badge.setVisible(False)
+        name_row.addWidget(self.badge, 0, Qt.AlignmentFlag.AlignVCenter)
+        name_row.addStretch(1)
+        info.addLayout(name_row)
         # 第二行兼作「积分」文案；uid_text() 走这里，保持旧只读接口可用
         self.uid_label = QLabel()
         self.uid_label.setObjectName("RowPoints")
         info.addWidget(self.uid_label)
-        h.addLayout(info, 1)
+        top.addLayout(info, 1)
+        outer.addLayout(top)
 
-        right = QVBoxLayout()
-        right.setSpacing(4)
-        right.setContentsMargins(0, 0, 0, 0)
-        right.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        self.badge = QLabel("")
-        self.badge.setObjectName("RowBadge")
-        self.badge.setVisible(False)
-        right.addWidget(self.badge, 0, Qt.AlignmentFlag.AlignRight)
-
+        foot = QHBoxLayout()
+        foot.setSpacing(8)
+        self.note = QLabel("")
+        self.note.setObjectName("RowNote")
+        self.note.setVisible(False)
+        foot.addWidget(self.note, 1, Qt.AlignmentFlag.AlignVCenter)
         self.btn_switch = QPushButton("切换账号")
         self.btn_switch.setObjectName("RowSwitch")
         self.btn_switch.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_switch.setFixedHeight(28)
-        self.btn_switch.setToolTip(
-            "把客户端登录身份切到这个账号：备份认证文件 → 关闭客户端 → "
-            "改写登录凭据 → 重新启动"
-        )
         self.btn_switch.clicked.connect(
             lambda _checked=False: self.switch_requested.emit(self.uid)
         )
-        right.addWidget(self.btn_switch, 0, Qt.AlignmentFlag.AlignRight)
-        h.addLayout(right, 0)
+        foot.addWidget(self.btn_switch, 0, Qt.AlignmentFlag.AlignRight)
+        outer.addLayout(foot)
 
     # ------------------------------------------------------------ 状态
     def set_active(self, on: bool) -> None:
         self._login = bool(on)
-        self.setObjectName("AccountRowActive" if on else "AccountRow")
-        self.avatar.setStyleSheet(account_avatar_qss(on, AVATAR_SIZE))
-        self.style().unpolish(self)
-        self.style().polish(self)
+        self._apply_state_name()
 
     def set_viewing(self, on: bool) -> None:
         self._viewing = bool(on)
         self._apply_badge()
+        self._apply_state_name()
+
+    def _apply_state_name(self) -> None:
+        """行样式由「登录 + 查看中」共同决定。
+
+        只认登录时，正在查看的那一行的底色与描边和普通行完全一样，
+        只剩一枚浅灰徽标 —— 用户点完看不出选中了谁。三种状态各用一个
+        objectName，QSS 才能把「当前账号」和「查看中」画成两种选中态。
+        """
+        name = (
+            "AccountRowActive" if self._login else
+            "AccountRowViewing" if self._viewing else
+            "AccountRow"
+        )
+        self.avatar.setStyleSheet(
+            account_avatar_qss(
+                self._login, AVATAR_SIZE, viewing=self._viewing and not self._login
+            )
+        )
+        if self.objectName() != name:
+            self.setObjectName(name)
+            self.style().unpolish(self)
+            self.style().polish(self)
 
     def _apply_badge(self) -> None:
-        """徽标三态：当前账号（绿）/ 查看中（浅）/ 不显示。
+        """一行里的状态文案：徽标 + 底部说明 + 按钮，三处口径必须一致。
 
-        两枚徽标不并存：同一行同时说「这是登录身份」和「正在看它」是废话，
-        原型也只留一个位置。
+        两枚徽标不并存：同一行同时说「这是登录身份」和「正在看它」是废话。
         """
         if self._login:
-            text, name = "当前账号", "RowBadge"
+            text, name = "● 当前账号", "RowBadge"
+            note, note_name = "登录身份：此账号", "RowNoteLogin"
+            action, enabled = "使用中", False
         elif self._viewing:
-            text, name = "查看中", "RowBadgeIdle"
+            text, name = "● 仅查看", "RowBadgeViewing"
+            note, note_name = "预览不改变登录身份", "RowNoteViewing"
+            action, enabled = "切换到此账号", True
         else:
             text, name = "", "RowBadge"
+            note, note_name = "", "RowNote"
+            action, enabled = "切换账号", True
         self.badge.setText(text)
         self.badge.setObjectName(name)
         self.badge.setVisible(bool(text))
         self.badge.style().unpolish(self.badge)
         self.badge.style().polish(self.badge)
+        self.note.setText(note)
+        self.note.setObjectName(note_name)
+        self.note.setVisible(bool(note))
+        self.note.style().unpolish(self.note)
+        self.note.style().polish(self.note)
+        self.btn_switch.setText(action)
+        self.btn_switch.setEnabled(enabled)
 
     def set_data(
         self,
@@ -206,16 +243,11 @@ class AccountRow(QFrame):
         self.uid = info.uid
         label = info.name or info.uid
         self.set_active(login)
-        self._viewing = bool(viewing)
+        self.set_viewing(viewing)
         self.avatar.setText(label[:1] or "?")
         self.name.setText(label)
         self.uid_label.setText(f"积分 {credit.value_text if credit else '—'}")
-        self._apply_badge()
 
-        self.btn_switch.setEnabled(not login)
-        # 文案固定「切换账号」：登录账号的按钮只置灰，不再把字样改成
-        # 「当前账号」—— 那会和右上角的徽标重复显示两次，看不出哪个是状态
-        self.btn_switch.setText("切换账号")
         self.btn_switch.setToolTip(
             "客户端此刻已登录这个账号" if login else
             f"把客户端登录身份切到「{label}」：备份认证文件 → 关闭客户端 → "
@@ -301,6 +333,23 @@ class AccountDetail(QFrame):
         v.setSpacing(16)
         outer.addWidget(self.body)
         outer.addStretch(1)
+
+        # ---- 预览横幅：仅查看时出现，明确「数据换了、登录身份没换」
+        self.preview_banner = QFrame()
+        self.preview_banner.setObjectName("AcctPreviewBanner")
+        self.preview_banner.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.preview_banner.setVisible(False)
+        pv = QHBoxLayout(self.preview_banner)
+        pv.setContentsMargins(12, 10, 12, 10)
+        pv.setSpacing(10)
+        eye = QLabel("●")
+        eye.setObjectName("AcctPreviewEye")
+        pv.addWidget(eye, 0, Qt.AlignmentFlag.AlignTop)
+        self.preview_text = QLabel()
+        self.preview_text.setObjectName("AcctPreviewText")
+        self.preview_text.setWordWrap(True)
+        pv.addWidget(self.preview_text, 1)
+        v.addWidget(self.preview_banner)
 
         # ---- 身份
         head = QHBoxLayout()
@@ -496,11 +545,13 @@ class AccountDetail(QFrame):
         login: bool = False,
         session_count: int | None = None,
         unscanned: bool = False,
+        login_name: str = "",
     ) -> None:
         if info is None:
             self.uid = ""
             self.confirm.setVisible(False)
             self.body.setVisible(False)
+            self.preview_banner.setVisible(False)
             self.lbl_empty.setVisible(True)
             return
         self.uid = info.uid
@@ -511,9 +562,21 @@ class AccountDetail(QFrame):
 
         label = info.name or info.uid
         self.avatar.setText(label[:1] or "?")
-        self.avatar.setStyleSheet(account_avatar_qss(login, DETAIL_AVATAR))
+        self.avatar.setStyleSheet(
+            account_avatar_qss(login, DETAIL_AVATAR, viewing=not login)
+        )
         self.name.setText(label)
-        self.badge.setVisible(login)
+        self.badge.setText("当前账号" if login else "● 仅查看")
+        self.badge.setObjectName("RowBadge" if login else "RowBadgeViewing")
+        self.badge.setVisible(True)
+        self.badge.style().unpolish(self.badge)
+        self.badge.style().polish(self.badge)
+        self.preview_banner.setVisible(not login)
+        if not login:
+            self.preview_text.setText(
+                f"正在预览「{label}」，当前登录身份仍是「{login_name or '本机登录账号'}」。"
+                "此页面仅展示数据；签到、刷新积分等操作需先切换账号。"
+            )
 
         bits = [accounts_mod.short_uid(info.uid)]
         if not info.has_local_data:
@@ -694,6 +757,27 @@ class AccountsPage(HeadedPage):
         tools.addWidget(self.btn_add)
         v.addWidget(bar)
 
+        # ---- 状态图例：绿色=登录身份，蓝色虚线=仅查看，白底=其它账号
+        legend = QFrame()
+        legend.setObjectName("AcctLegend")
+        lg = QHBoxLayout(legend)
+        lg.setContentsMargins(20, 0, 20, 0)
+        lg.setSpacing(22)
+        for obj, text in (
+            ("AcctSwatchGreen", "绿色 · 当前登录身份：你的操作作用于此账号"),
+            ("AcctSwatchBlue", "蓝色虚线 · 仅查看：只预览数据，不改变登录身份"),
+            ("AcctSwatchPlain", "白底 · 其他账号：可切换"),
+        ):
+            swatch = QLabel()
+            swatch.setObjectName(obj)
+            swatch.setFixedSize(12, 12)
+            lg.addWidget(swatch, 0, Qt.AlignmentFlag.AlignVCenter)
+            cap = QLabel(text)
+            cap.setObjectName("AcctLegendText")
+            lg.addWidget(cap, 0, Qt.AlignmentFlag.AlignVCenter)
+        lg.addStretch(1)
+        v.addWidget(legend)
+
         # ---- 内容：左列表 + 右详情
         content = QHBoxLayout()
         content.setSpacing(16)
@@ -845,6 +929,9 @@ class AccountsPage(HeadedPage):
             login=current is not None and current.uid == self._login_uid,
             session_count=self._counts.get(current.uid) if current is not None else None,
             unscanned=current is not None and current.uid in self._unscanned,
+            login_name=next(
+                (i.name or i.uid for i in self._infos if i.uid == self._login_uid), ""
+            ),
         )
 
     def _update_viewing(self) -> None:

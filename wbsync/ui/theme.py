@@ -68,8 +68,26 @@ GREEN_BRIGHT = "#18B25C"     # 头像 / 当前账号徽标
 HEADER_GREEN_FROM = "#0C9249"
 HEADER_GREEN_MID = "#15A858"
 HEADER_GREEN_TO = "#2FBD72"
-ACTIVE_CARD_BG = "#F6FFFA"   # 当前账号卡的极浅薄荷底
-ACTIVE_CARD_BORDER = "#0EA653"
+# 账号状态区分设计稿（2026-12-06）色值：绿色=登录身份，蓝色=仅查看
+DESIGN_GREEN = "#1FA45A"
+DESIGN_GREEN_DARK = "#178A4B"
+DESIGN_GREEN_BG = "#EFF8F1"
+DESIGN_GREEN_LINE = "#2BB166"
+DESIGN_BLUE = "#3D7DE8"
+DESIGN_BLUE_DARK = "#2F66C4"
+DESIGN_BLUE_BG = "#F2F6FE"
+DESIGN_BLUE_LINE = "#B9D2F6"
+DESIGN_BLUE_DASH = "#8DB4F2"
+DESIGN_LINE = "#E6EBEF"
+DESIGN_AVATAR_VIEW = "#9DB2C4"
+DESIGN_AVATAR_IDLE = "#D7DEE3"
+ACTIVE_CARD_BG = DESIGN_GREEN_BG
+ACTIVE_CARD_BORDER = DESIGN_GREEN_LINE
+VIEWING_CARD_BG = DESIGN_BLUE_BG
+VIEWING_CARD_BG_HOVER = DESIGN_BLUE_BG
+VIEWING_CARD_BORDER = DESIGN_BLUE_DASH
+VIEWING_ACCENT = DESIGN_BLUE
+VIEWING_TEXT = DESIGN_BLUE_DARK
 TOP_BAR_RULE = "#EDF0F3"
 
 DANGER = "#C2352B"
@@ -1218,17 +1236,51 @@ QFrame#AcctListPane {{
     border: 1px solid {CARD_BORDER};
     border-radius: 12px;
 }}
-QFrame#AccountRow, QFrame#AccountRowActive {{
+QFrame#AcctLegend {{
+    background: transparent;
+}}
+QLabel#AcctLegendText {{
+    color: {TEXT_SECONDARY};
+    font-size: 11px;
+    background: transparent;
+}}
+QLabel#AcctSwatchGreen {{
+    background: {DESIGN_GREEN_BG};
+    border: 2px solid {DESIGN_GREEN_LINE};
+    border-radius: 3px;
+}}
+QLabel#AcctSwatchBlue {{
+    background: {DESIGN_BLUE_BG};
+    border: 2px dashed {DESIGN_BLUE_DASH};
+    border-radius: 3px;
+}}
+QLabel#AcctSwatchPlain {{
     background: {BG_CARD};
-    border: 1px solid {CARD_BORDER};
-    border-radius: 10px;
+    border: 2px solid {DESIGN_LINE};
+    border-radius: 3px;
+}}
+QFrame#AccountRow, QFrame#AccountRowActive, QFrame#AccountRowViewing {{
+    background: {BG_CARD};
+    border: 1px solid {DESIGN_LINE};
+    border-radius: 12px;
 }}
 QFrame#AccountRow:hover {{
-    border-color: {PRIMARY};
+    border-color: {DESIGN_GREEN_LINE};
 }}
 QFrame#AccountRowActive {{
-    background: {ACTIVE_CARD_BG};
-    border: 1px solid {ACTIVE_CARD_BORDER};
+    background: {DESIGN_GREEN_BG};
+    border: 1px solid {DESIGN_GREEN_LINE};
+    border-left: 4px solid {DESIGN_GREEN};
+}}
+QFrame#AccountRowViewing {{
+    background: {DESIGN_BLUE_BG};
+    border: 1px dashed {DESIGN_BLUE_DASH};
+    border-left: 4px solid {DESIGN_BLUE};
+}}
+QFrame#AccountRowViewing:hover {{
+    background: {DESIGN_BLUE_BG};
+    border: 1px dashed {DESIGN_BLUE};
+    border-left: 4px solid {DESIGN_BLUE};
 }}
 QLabel#RowName {{
     font-size: 14px;
@@ -1242,34 +1294,67 @@ QLabel#RowPoints {{
     background: transparent;
 }}
 QLabel#RowBadge {{
-    background: {PRIMARY_SOFT};
-    color: {PRIMARY_TEXT};
+    background: {DESIGN_GREEN};
+    color: #FFFFFF;
     border-radius: 999px;
     padding: 2px 8px;
     font-size: 11px;
 }}
-QLabel#RowBadgeIdle {{
-    background: {BG_HOVER};
-    color: {TEXT_SECONDARY};
+QLabel#RowBadgeViewing {{
+    background: {BG_CARD};
+    color: {DESIGN_BLUE_DARK};
+    border: 1px solid {DESIGN_BLUE_LINE};
     border-radius: 999px;
     padding: 2px 8px;
     font-size: 11px;
+}}
+QLabel#RowNoteLogin {{
+    color: {DESIGN_GREEN_DARK};
+    font-size: 11px;
+    background: transparent;
+}}
+QLabel#RowNoteViewing {{
+    color: {DESIGN_BLUE_DARK};
+    font-size: 11px;
+    background: transparent;
 }}
 QPushButton#RowSwitch {{
     background: {BG_CARD};
-    border: 1px solid {PRIMARY};
-    color: {PRIMARY_TEXT};
-    border-radius: 999px;
+    border: 1px solid {DESIGN_GREEN_LINE};
+    color: {DESIGN_GREEN_DARK};
+    border-radius: 9px;
     padding: 0 12px;
     font-size: 12px;
 }}
 QPushButton#RowSwitch:hover {{
-    background: {PRIMARY_TINT};
+    background: {DESIGN_GREEN_BG};
+}}
+QFrame#AccountRowViewing QPushButton#RowSwitch {{
+    border: 1px solid {DESIGN_BLUE_LINE};
+    color: {DESIGN_BLUE_DARK};
+}}
+QFrame#AccountRowViewing QPushButton#RowSwitch:hover {{
+    background: {DESIGN_BLUE_BG};
 }}
 QPushButton#RowSwitch:disabled {{
-    border-color: {BORDER_STRONG};
-    color: {TEXT_TERTIARY};
-    background: {BG_HOVER};
+    border: none;
+    color: {DESIGN_GREEN_DARK};
+    background: {BG_CARD};
+}}
+QFrame#AcctPreviewBanner {{
+    background: {DESIGN_BLUE_BG};
+    border: 1px solid {DESIGN_BLUE_LINE};
+    border-radius: 12px;
+}}
+QLabel#AcctPreviewEye {{
+    color: {DESIGN_BLUE};
+    font-size: 14px;
+    background: transparent;
+}}
+QLabel#AcctPreviewText {{
+    color: {DESIGN_BLUE_DARK};
+    font-size: 12px;
+    background: transparent;
 }}
 QFrame#AcctDetail {{
     background: {BG_CARD};
@@ -1477,8 +1562,13 @@ QMenu::separator {{
 # 只有叶子控件（头像）可以带自己的 QSS：给容器 setStyleSheet 会把它下面整棵
 # 子树的全局 QSS 挡掉，徽标、按钮、统计文字会一起失色。卡片两态走 objectName
 # + unpolish/polish，规则里那两条线同理只作用于自身。
-def account_avatar_qss(active: bool, size: int = 38) -> str:
-    bg = GREEN_BRIGHT if active else "#A6A9B0"
+def account_avatar_qss(active: bool, size: int = 38, viewing: bool = False) -> str:
+    if active:
+        bg = DESIGN_GREEN
+    elif viewing:
+        bg = DESIGN_AVATAR_VIEW
+    else:
+        bg = DESIGN_AVATAR_IDLE
     return (
         f"QLabel{{background:{bg};color:#FFFFFF;border-radius:{size // 2}px;"
         "font-size:18px;font-weight:600;}"

@@ -453,7 +453,8 @@ def _run_selftest() -> int:
         )
         if probe_page.count() != 1:
             raise RuntimeError(f"账号列表行数异常：{probe_page.count()}")
-        if probe_page.card(0).badge.text() != "当前账号":
+        # 设计稿的徽标带一个圆点前缀（● 当前账号），只断言语义，不锁死装饰字符
+        if "当前账号" not in probe_page.card(0).badge.text():
             raise RuntimeError("登录账号的徽标没出现")
         lines.append("ui: 账号页 列表 + 详情 + 空态 就绪")
         probe_page.set_accounts([], hidden_count=0)
@@ -525,17 +526,110 @@ def _run_selftest() -> int:
             _cred_ok = sw._store.get(_pick_uid) is not None
             _expect_step = 1 if _cred_ok else 0
             _direct_ok = sw.target_uid == _pick_uid and sw._step == _expect_step
+            # 计划复用探针（2026-12-06 反馈）：只有凭据就绪才会进第 2 步、才有计划。
+            # 「上一步 → 下一步」不改变目标 / 源 / 删除同步三项输入，不该重算；
+            # 重算一次要重读整库并逐条读正文，实测最慢的组合 5 秒，表现为僵住。
+            _plan_reused = None
+            if _cred_ok and _expect_step == 1:
+                _plan_before = sw._plan
+                sw._goto(0)
+                sw._goto(1)
+                _plan_reused = sw._plan is _plan_before and _plan_before is not None
             sw.close()
             if not _direct_ok:
                 raise RuntimeError(
                     f"切换向导卡片入口异常：target={sw.target_uid!r} "
                     f"step={sw._step}（期望 target={_pick_uid!r} step={_expect_step}）"
                 )
+            if _plan_reused is False:
+                raise RuntimeError("切换向导「上一步 → 下一步」又重新算了复制计划")
             lines.append(
                 f"ui: 切换向导卡片入口直达第 {sw._step + 1} 步，目标预选生效"
             )
+            if _plan_reused:
+                lines.append("ui: 切换向导来回翻步骤复用计划（不重读会话库）")
         else:
             lines.append("ui: 切换向导探针跳过（本机只有一个账号）")
+
+        # 关闭行为探针（2026-12-06 反馈：关窗口应先问「退出 / 最小化到托盘」）。
+        # 不弹真对话框，只验三条底线 —— 任一条破了，用户都会「关掉就找不回来」：
+        #   1) 托盘可用性与实际操作一致（不可用时必须原地不动，不许藏窗口）；
+        #   2) 收进托盘后能从托盘还原；
+        #   3) 确认退出后 closeEvent 放行（否则自检自己都会卡在询问框上）。
+        from PySide6.QtGui import QCloseEvent as _CloseEv
+        from PySide6.QtWidgets import QSystemTrayIcon as _TrayIcon
+
+        win._tray_hinted = True  # 自检别弹系统气泡
+        _tray_ok = _TrayIcon.isSystemTrayAvailable()
+        _took = win._minimize_to_tray()
+        if _took != _tray_ok:
+            raise RuntimeError(
+                f"托盘链路异常：isSystemTrayAvailable={_tray_ok}，_minimize_to_tray={_took}"
+            )
+        if not _tray_ok:
+            if not win.isHidden():
+                raise RuntimeError("没有托盘区却把主窗口藏起来了（将无法找回）")
+            lines.append("ui: 无托盘区时不藏窗口 / 就绪")
+        else:
+            if not win.isHidden() or win._tray is None or not win._tray.isVisible():
+                raise RuntimeError("最小化到托盘没有生效")
+            win._restore_from_tray()
+            if win.isHidden() or win._tray.isVisible():
+                raise RuntimeError("从托盘还原没有生效")
+            lines.append("ui: 最小化到托盘 / 托盘还原 就绪")
+        # 上面真 show 过一次：把「已见过几何」复位，免得自检把算出来的尺寸
+        # 当成用户偏好写进 winsize（showEvent 里就是靠这个标志决定存不存的）
+        win._geometry_seen = False
+
+        # 「不再询问」探针（2026-12-06 反馈：勾过「不再提示」应记住这次选择）。
+        # 验三件事，缺一条这个勾选就等于没做：
+        #   1) 偏好能落盘往返，未知值必须退回「每次询问」；
+        #   2) 记住「最小化到托盘」后关窗口不再弹框，直接收进托盘；
+        #   3) 「恢复询问」能把记忆清掉，且「⋯」里的入口跟着消失。
+        # 全部用临时目录与内存字段，不碰用户真实偏好。
+        import tempfile as _tmpfile
+
+        from wbsync import uistate as _closepref
+
+        with _tmpfile.TemporaryDirectory() as _tmp_dir:
+            _closepref.save_close_action(_closepref.CLOSE_QUIT, base=_tmp_dir)
+            if _closepref.load_close_action(base=_tmp_dir) != _closepref.CLOSE_QUIT:
+                raise RuntimeError("关闭动作偏好写读不一致")
+            _closepref.save_close_action(_closepref.CLOSE_TRAY, base=_tmp_dir)
+            if _closepref.load_close_action(base=_tmp_dir) != _closepref.CLOSE_TRAY:
+                raise RuntimeError("关闭动作偏好覆写失败")
+            _closepref.save_close_action("bogus", base=_tmp_dir)
+            if _closepref.load_close_action(base=_tmp_dir) != _closepref.CLOSE_ASK:
+                raise RuntimeError("未知的关闭动作没有被当成「每次询问」")
+        lines.append("ui: 关闭动作偏好 往返 / 未知值兜底 就绪")
+
+        if _tray_ok:
+            _saved_action = win._close_action
+            win._remember_close_action(_closepref.CLOSE_TRAY, save=False)
+            if not win.act_close_ask.isVisible():
+                raise RuntimeError("记住关闭动作后，「恢复询问」入口没有出现")
+            win._tray_hinted = True
+            _ev_pref = _CloseEv()
+            win.closeEvent(_ev_pref)
+            if _ev_pref.isAccepted() or not win.isHidden():
+                raise RuntimeError("记住「最小化到托盘」后，关闭没有按记忆直接执行")
+            win._restore_from_tray()
+            win._geometry_seen = False
+            win._remember_close_action(_closepref.CLOSE_ASK, save=False)
+            if win._close_action or win.act_close_ask.isVisible():
+                raise RuntimeError("「恢复询问」没有清掉关闭动作，「⋯」入口仍在")
+            win._close_action = _saved_action
+            win.act_close_ask.setVisible(bool(_saved_action))
+            lines.append("ui: 关闭动作记忆 / 记忆后直接执行 / 恢复询问 就绪")
+        else:
+            lines.append("ui: 关闭动作记忆探针跳过（无托盘区，快捷路径无法验证）")
+
+        win._quit_allowed = True
+        _ev = _CloseEv()
+        win.closeEvent(_ev)
+        if not _ev.isAccepted():
+            raise RuntimeError("确认退出后 closeEvent 未放行")
+        lines.append("ui: 关闭确认后放行退出 / 就绪")
 
         win.close()
         cfg.close()

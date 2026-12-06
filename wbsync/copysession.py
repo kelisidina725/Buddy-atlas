@@ -45,7 +45,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import dbcopy, guard, paths, spacelink
-from .fingerprint import fingerprint_of_file, lf_size
+from .fingerprint import digest_of_file, lf_size
 
 LEDGER_NAME = "wbsync-copies.json"
 LEDGER_VERSION = 1
@@ -511,7 +511,7 @@ def _mark_target_duplicates(
        B.cid2 就是 A.cid1 的副本；多跳由 `canonical_cid` 走到家族根，往返链
        （A→B→A）一样认得出来，直接给出该比对的那一条。
     2. **内容**（最终判定，必须比）：副本是 cid 等长替换，LF 字节数必然相同，
-       所以先按尺寸撞车预筛，再比归一化全文摘要 —— `fingerprint_of_file(p, cid)`
+       所以先按尺寸撞车预筛，再比归一化全文摘要 —— `digest_of_file(p, cid)`
        会把本会话自己的 cid 换成占位符，两份副本摘要因此相等。
 
     ★ 血缘只锁候选、不单独定罪：目标里可能是**同一份会话的旧版本**（用户后来在
@@ -557,9 +557,11 @@ def _mark_target_duplicates(
             return cache[cid]
         got: tuple[str, int] | None = None
         for p in bodies.get(cid, []):
-            fp = fingerprint_of_file(p, cid)
-            if fp is not None:
-                got = (fp.digest, fp.line_count)
+            # 这里只比 digest：前缀逐行 hash 对本判定无用，却要走纯 Python 的
+            # FNV-1a（实测 5.1s 里 4.5s 在它身上）。摘要本身就是 hashlib，
+            # 口径与完整指纹逐字节一致，可以安全互比。
+            got = digest_of_file(p, cid)
+            if got is not None:
                 break
         cache[cid] = got
         return got

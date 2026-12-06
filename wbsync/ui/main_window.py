@@ -34,6 +34,7 @@ from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -52,6 +53,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QStackedWidget,
+    QSystemTrayIcon,
     QTableWidget,
     QTableWidgetItem,
     QToolButton,
@@ -769,6 +771,15 @@ class MainWindow(QMainWindow):
         # 切换向导单实例闸门：exec() 是嵌套事件循环，期间到达的第二次触发
         # 若再开一个向导，屏幕上就会叠出两套底栏（2026-11-05 用户截图）
         self._switch_dialog_open = False
+        # 关闭窗口先问「退出还是收进托盘」：`_quit_allowed` 只在用户确认退出后置位，
+        # 否则 closeEvent 一律拦下来 —— 误点标题栏的 × 不该直接掐断正在跑的导入/签到。
+        self._quit_allowed = False
+        # 托盘按需创建：平时不占托盘位，只有「最小化到托盘」之后才挂出来
+        self._tray: QSystemTrayIcon | None = None
+        self._tray_hinted = False
+        # 「不再询问」记住的关闭动作（tray / quit / 空=每次询问）。
+        # 记住之后 closeEvent 不再弹框，直接按这个值行事；入口在「⋯」菜单里可改回询问。
+        self._close_action = uistate.load_close_action()
         # 导入编排状态：待执行的导入参数、客户端 exe 路径、是否自动重启
         self._pending_import: tuple = ([], True, False)
         self._pending_sync: tuple = ()
@@ -1185,6 +1196,13 @@ class MainWindow(QMainWindow):
         self.act_unmapped.setToolTip(_SCOPE_TIPS[SCOPE_UNMAPPED])
         self.act_unmapped.toggled.connect(self._on_unmapped_only)
         self.act_unmapped.setVisible(False)
+        menu.addSeparator()
+        # 「不再询问」是单向的：勾过之后连对话框都不再出现，回头路必须留在界面上，
+        # 否则用户想改回来只能去翻 wbsync-ui.json。没记住过就不显示，免得占位。
+        self.act_close_ask = menu.addAction("关闭窗口时恢复询问")
+        self.act_close_ask.setToolTip("取消「不再询问」，下次关窗口重新问你退出还是最小化")
+        self.act_close_ask.triggered.connect(self._reset_close_action)
+        self.act_close_ask.setVisible(bool(self._close_action))
         self.btn_more.setMenu(menu)
         acts.addWidget(self.btn_more)
 
@@ -4128,7 +4146,188 @@ class MainWindow(QMainWindow):
         self._refresh_client_state()
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt 命名
-        """退出前记下窗口几何 —— 用户调小过一次，下次不该再撑回设计稿。"""
+        """关闭窗口先问：彻底退出，还是收进托盘在后台继续跑。
+
+        ## 为什么不是「直接最小化」
+        本工具的长任务（导入写库、签到、刷新积分、切换账号）都在后台线程里跑，
+        点标题栏的 × 就断开，用户往往只是想把它挪开。默认改问一句，
+        且默认按钮落在「最小化到托盘」上 —— 误按回车不会掐断任务。
+
+        ## 为什么托盘化用 hide() 而不是 showMinimized()
+        `showMinimized()` 在任务栏仍留一个窗口按钮，只是内容折叠起来，
+        和「挂在后台、只留托盘图标」是两回事。
+
+        ## 「不再询问」之后
+        勾过勾选框就把这次的选择记进偏好（`uistate.close_action`），
+        下次直接按它行事、不再弹框；想改回来走「⋯ → 关闭窗口时恢复询问」。
+        """
+        if self._quit_allowed:
+            self._remember_geometry()
+            super().closeEvent(event)
+            return
+
+        choice = self._close_action
+        tray_ok = self._ensure_tray() is not None
+        if choice == "tray" and not tray_ok:
+            # 记住的是收托盘，但这台机器此刻没有托盘区 —— 藏起来就没有任何入口
+            # 能找回窗口。宁可退回询问，也绝不按记忆把窗口藏丢。
+            choice = uistate.CLOSE_ASK
+            self._close_action = uistate.CLOSE_ASK
+            uistate.save_close_action(uistate.CLOSE_ASK)
+        if not choice:
+            choice = self._ask_close_action(tray_ok)
+        if choice == "tray":
+            # 本次关闭不生效：窗口只隐藏，事件循环与后台线程都继续
+            event.ignore()
+            self._minimize_to_tray()
+            return
+        if choice == "quit":
+            # 统一从 `_quit_now` 走：先置位再关，避免 close 重入时又问一遍
+            event.ignore()
+            self._quit_now()
+            return
+        event.ignore()
+
+    def _remember_geometry(self) -> None:
+        """记下窗口几何 —— 用户调小过一次，下次不该再撑回设计稿。"""
         if getattr(self, "_geometry_seen", False):
             winsize.save(self)
-        super().closeEvent(event)
+
+    # ---- 托盘与退出
+    def _ensure_tray(self) -> QSystemTrayIcon | None:
+        """按需建托盘图标；系统没有托盘区时返回 None。
+
+        ★ 没有托盘就**不能**提供「最小化到托盘」：窗口藏起来之后没有任何入口
+          能把它找回来。调用方据返回值退化成「只问退不退出」。
+        """
+        if self._tray is not None:
+            return self._tray
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return None
+
+        tray = QSystemTrayIcon(icons.app_icon(), self)
+        tray.setToolTip(f"{APP_NAME} 正在后台运行  v{__version__}")
+        menu = QMenu(self)
+        act_show = menu.addAction("打开主窗口")
+        act_show.triggered.connect(self._restore_from_tray)
+        menu.addSeparator()
+        act_quit = menu.addAction("退出")
+        act_quit.triggered.connect(self._quit_now)
+        tray.setContextMenu(menu)
+        tray.activated.connect(self._on_tray_activated)
+        self._tray = tray
+        return tray
+
+    def _on_tray_activated(self, reason) -> None:
+        """左键单击与双击都还原窗口 —— 点托盘图标的第一直觉就是「打开它」。"""
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            self._restore_from_tray()
+
+    def _minimize_to_tray(self) -> bool:
+        """藏起主窗口并挂出托盘图标。返回是否真的收进了托盘。"""
+        tray = self._ensure_tray()
+        if tray is None:
+            # 兜底：没有托盘就别藏窗口，藏了就没入口能找回来
+            return False
+        self.hide()
+        tray.show()
+        if not self._tray_hinted:
+            # 只在第一次给气泡：每次都弹等于教用户去关掉通知
+            self._tray_hinted = True
+            tray.showMessage(
+                "已收进托盘",
+                "程序仍在后台运行。单击托盘图标打开主窗口，右键菜单里可以退出。",
+                QSystemTrayIcon.MessageIcon.Information,
+                4000,
+            )
+        return True
+
+    def _restore_from_tray(self) -> None:
+        if self._tray is not None:
+            self._tray.hide()
+        # show() 沿用隐藏前的窗口状态（最大化 / 普通），不必先 showNormal 抹掉它
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def _hide_tray(self) -> None:
+        if self._tray is not None:
+            self._tray.hide()
+
+    def _quit_now(self) -> None:
+        """唯一的退出出口：置位 → 收托盘 → 关窗 → 结束事件循环。"""
+        self._quit_allowed = True
+        self._remember_geometry()
+        self._hide_tray()
+        self.close()
+        app = QApplication.instance()
+        if app is not None:
+            # quitOnLastWindowClosed 默认已经会退出，这里仍显式收一次：
+            # 将来若再挂别的顶层窗口，从托盘退出这条路也不会漏掉事件循环。
+            app.quit()
+
+    def _ask_close_action(self, tray_ok: bool) -> str:
+        """问一次关闭意图，返回 `tray` / `quit` / `cancel`。
+
+        勾上「不再询问」时，把**这次点的那个按钮**记进偏好，下次不再弹框。
+        点「取消」永远不记：取消的意思是「我还没决定」，不是一种偏好。
+        """
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        chk = QCheckBox(box)
+        chk.setText("不再询问，下次直接按这次的选择处理")
+        box.setCheckBox(chk)
+
+        if not tray_ok:
+            box.setWindowTitle("退出")
+            box.setText(f"要退出 {APP_NAME} 吗？")
+            box.setInformativeText(
+                "当前系统没有可用的托盘区，关闭窗口后将直接退出。"
+            )
+            btn_quit = box.addButton("退出", QMessageBox.ButtonRole.DestructiveRole)
+            btn_cancel = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+            box.setDefaultButton(btn_cancel)
+            box.exec()
+            choice = "quit" if box.clickedButton() is btn_quit else "cancel"
+        else:
+            box.setWindowTitle("关闭窗口")
+            box.setText("要退出，还是收进托盘在后台继续运行？")
+            box.setInformativeText(
+                "收进托盘后，正在进行的导入、签到与刷新不会中断；"
+                "单击托盘图标可随时打开主窗口，右键菜单里有「退出」。"
+            )
+            btn_tray = box.addButton("最小化到托盘", QMessageBox.ButtonRole.AcceptRole)
+            btn_quit = box.addButton("退出", QMessageBox.ButtonRole.DestructiveRole)
+            btn_cancel = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+            box.setDefaultButton(btn_tray)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked is btn_tray:
+                choice = "tray"
+            elif clicked is btn_quit:
+                choice = "quit"
+            else:
+                choice = "cancel"
+
+        if choice in ("tray", "quit") and chk.isChecked():
+            self._remember_close_action(choice)
+        return choice
+
+    def _remember_close_action(self, action: str, save: bool = True) -> None:
+        """记住「不再询问」的选择，并让「⋯」里的恢复入口显出来。
+
+        `save=False` 只给自检用：验界面联动，但绝不改用户真实的偏好文件。
+        """
+        self._close_action = action if action in ("tray", "quit") else uistate.CLOSE_ASK
+        if save:
+            uistate.save_close_action(self._close_action)
+        act = getattr(self, "act_close_ask", None)
+        if act is not None:
+            act.setVisible(bool(self._close_action))
+
+    def _reset_close_action(self) -> None:
+        """改回「每次询问」。这是「不再询问」唯一的回头路，必须随手可达。"""
+        self._remember_close_action(uistate.CLOSE_ASK)

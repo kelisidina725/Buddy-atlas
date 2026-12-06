@@ -159,6 +159,38 @@ def fingerprint_of_file(
     )
 
 
+def digest_of_file(
+    path: str | os.PathLike[str], cid: str = ""
+) -> tuple[str, int] | None:
+    """只算「归一化全文摘要 + 行数」，跳过逐行前缀 hash。
+
+    ## 为什么单开一个入口
+
+    `fingerprint_of_file` 顺带算的前缀 hash 是**纯 Python 逐字节**的 FNV-1a，
+    几十 MB 正文就要好几秒；而摘要本身走 `hashlib`（C 实现），同一批文件不到 0.3s。
+    只要判定「两份内容是否完全相同」的调用方（账号复制的判重）根本用不到前缀 hash，
+    却要为它付 90% 以上的时间 —— 实测 5.1s 里有 4.5s 花在 FNV 上，
+    表现就是切换账号向导点「下一步」时主线程僵住数秒。
+
+    **摘要口径与 `fingerprint_of_file` 逐字节一致**（同一 `_normalize`、同样的
+    行尾处理、同样的 `errors="replace"`），所以两处的 digest 可以直接互比；
+    只有 `prefix_hashes` 是空的，需要前缀级判定的调用方（对齐/导入）仍须用
+    完整版。读不到返回 None，与完整版同语义。
+    """
+    line_count = 0
+    h = hashlib.sha256()
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                line = raw[:-1] if raw.endswith("\n") else raw
+                line_count += 1
+                h.update(_normalize(line, cid).encode("utf-8"))
+                h.update(b"\n")
+    except OSError:
+        return None
+    return h.hexdigest(), line_count
+
+
 def lf_size(path: str | os.PathLike[str]) -> int | None:
     """正文的「LF 口径」字节数 = 原始字节数 − CR 个数。
 

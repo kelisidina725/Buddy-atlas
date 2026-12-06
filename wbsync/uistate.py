@@ -134,6 +134,31 @@ def save_switch_sync_delete(on: bool, base: str | os.PathLike[str] | None = None
     _update({"switch_sync_delete": bool(on)}, base)
 
 
+# ---------------------------------------------------------------- 关闭窗口的默认动作
+# 关闭时问过一次「退出还是收进托盘」，用户勾上「不再询问」就把**这次的选择**记住：
+# 选托盘的下次直接收进托盘，选退出的下次直接退出，不再弹框。
+#
+# 空串表示仍然每次询问 —— 这是缺省值，也是「恢复询问」写回去的值。
+# 只有用户明确勾选才落盘：老版本升级上来的人不该被静默改成某种行为。
+CLOSE_ASK = ""
+CLOSE_TRAY = "tray"
+CLOSE_QUIT = "quit"
+
+
+def load_close_action(base: str | os.PathLike[str] | None = None) -> str:
+    """读回记住的关闭动作。缺失 / 类型不对 / 未知值一律当「每次询问」。
+
+    ★ 宁可多问一次，也不能把一个看不懂的值当成「直接退出」执行。
+    """
+    raw = _read_all(base).get("close_action")
+    return raw if raw in (CLOSE_TRAY, CLOSE_QUIT) else CLOSE_ASK
+
+
+def save_close_action(action: str, base: str | os.PathLike[str] | None = None) -> None:
+    """写回关闭动作；传空串即恢复「每次询问」。其余偏好原样保留。"""
+    _update({"close_action": action if action in (CLOSE_TRAY, CLOSE_QUIT) else CLOSE_ASK}, base)
+
+
 # ---------------------------------------------------------------- 隐藏的会话
 # 「清除已删除」对 `transport=cloud` 的会话是无效的：删掉本地行等于抹掉客户端
 # 告诉云端「这条我删了」的唯一信号，客户端重启后对账会把会话重新下发

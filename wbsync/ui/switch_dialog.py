@@ -116,6 +116,10 @@ class SwitchAccountDialog(QDialog):
         self._preselect = preselect_uid or ""
         self._store = vault.Vault.load(base)
         self._plan: copysession.CopyPlan | None = None
+        # 生成 `_plan` 时的口径（目标账号 / 源账号 / 删除同步开关）。来回翻步骤
+        # 不该重算：`plan_copy` 要整库复制、再逐条读正文求 LF 字节数，实测几秒；
+        # 而只要这三项没变，结果必然一样。
+        self._plan_key: tuple[str, str, bool] | None = None
         self._deletion_plan: deletionsync.DeletionPlan | None = None
         self._target_uid = ""
         self._persona_available = False
@@ -556,6 +560,20 @@ class SwitchAccountDialog(QDialog):
         self._refresh_delete_note()
         self._refresh_persona_note()
         self._refresh_memory_note()
+        self._plan_key = (self._target_uid, self._current_uid, self.chk_delete_sync.isChecked())
+
+    def _plan_is_current(self) -> bool:
+        """当前 `_plan` 是否已经对应「现在的目标 / 源 / 删除同步口径」。
+
+        只为省掉重复计算：`plan_copy` 会先把会话库整份复制到临时目录，再逐条
+        读正文算 LF 字节数，40 条量级就要几秒。用户「上一步 → 下一步」只是
+        回头看一眼，没有任何口径变化，重算纯属白等（表现为光标转圈几秒）。
+        """
+        return self._plan is not None and self._plan_key == (
+            self._target_uid,
+            self._current_uid,
+            self.chk_delete_sync.isChecked(),
+        )
 
     def _refresh_persona_note(self) -> None:
         self._persona_add, self._persona_conflict = switch_mod.preview_persona(
@@ -823,7 +841,14 @@ class SwitchAccountDialog(QDialog):
         self.btn_import.setVisible(self._step == 0)
         self._sync_next_enabled()
 
-        if self._step == 1 and self._target_uid:
+        if self._step == 1 and self._target_uid and not self._plan_is_current():
+            # 先摆一句实话再开工：几秒的空窗里光有转圈光标，看着像卡死。
+            # 口径没变（例如「上一步」回来看一眼再「下一步」）时整段跳过，
+            # 树与勾选原样留着，不必重读一遍会话库。
+            self.lbl_copy_note.setText("正在统计源账号的会话…")
+            if self.isVisible():
+                # 只在已经露出来的窗口上抽事件：构造期还没 show，没必要重入事件循环
+                QApplication.processEvents()
             QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
             try:
                 self._recompute_plan()
@@ -870,6 +895,12 @@ class SwitchAccountDialog(QDialog):
         """
         self._refresh_delete_note()
         if self._step == 1 and self._target_uid:
+            # 口径变了必须重算（`_recompute_plan` 内部会再刷一次删除说明，
+            # 所以上面那次 `_refresh_delete_note` 的结果会被覆盖 —— 留着是为了
+            # 非第 2 步时也能更新文案）。
+            self.lbl_copy_note.setText("正在统计源账号的会话…")
+            if self.isVisible():
+                QApplication.processEvents()
             QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
             try:
                 self._recompute_plan()
@@ -950,9 +981,12 @@ class SwitchAccountDialog(QDialog):
                 "（正文保留，可恢复）"
             )
         elif self.sync_delete:
-            lines.append("· 不同步删除状态（各账号的存留已经一致）")
+            # 勾了同步但没有待同步项（族内各份都已删除）时，必须说成「已同步」，
+            # 不能再说「不同步删除状态」—— 那句话读起来像开关被关掉了，
+            # 用户会以为自己上一步的勾选没被带上。
+            lines.append("· 同步删除状态：各账号存留已一致，本次无需改动任何删除标记")
         else:
-            lines.append("· 不同步删除状态")
+            lines.append("· 不改动删除状态（未勾选同步删除）")
 
         if self.chk_memory.isChecked() and self._memory_available:
             lines.append("· 合并长期记忆（只补目标没有的小节与条目）")
