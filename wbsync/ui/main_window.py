@@ -1834,10 +1834,17 @@ class MainWindow(QMainWindow):
 
         dialog = OfficialLoginDialog(self)
         if dialog.start() and dialog.exec() and dialog.credential:
-            name = dialog.credential.get("nickname") or str(
-                dialog.credential.get("uid") or ""
-            )[:8]
-            QMessageBox.information(self, "官方登录", f"已收进账号：{name}")
+            uid = str(dialog.credential.get("uid") or "")
+            name = dialog.credential.get("nickname") or uid[:8]
+            # 用户主动重新添加 = 明确要它回到账号页。OAuth 只写 vault、不改
+            # 客户端认证文件，若不清掉此前「移出账号页」的偏好，登录例外
+            # （只看当前认证身份）不会命中它，新账号会一直被过滤掉。
+            if uid:
+                hidden = self._hidden_accounts()
+                if uid in hidden:
+                    hidden.discard(uid)
+                    uistate.save_hidden_accounts(hidden)
+            QMessageBox.information(self, "官方登录", f"已收录 {name}")
             self._refresh(clear_cache=False)
 
     def _run_checkin(self) -> None:

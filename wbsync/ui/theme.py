@@ -100,7 +100,7 @@ TABULAR = "Consolas, 'Cascadia Mono', monospace"
 
 # ---------------------------------------------------------------- 尺寸（固定项）
 
-SIDEBAR_WIDTH = 232
+SIDEBAR_WIDTH = 208
 HEADER_HEIGHT = 104
 TABLE_HEAD_HEIGHT = 44
 ROW_HEIGHT = 44
@@ -1283,13 +1283,13 @@ QFrame#AccountRowViewing:hover {{
     border-left: 4px solid {DESIGN_BLUE};
 }}
 QLabel#RowName {{
-    font-size: 14px;
+    font-size: 15px;
     font-weight: 600;
     color: {TEXT_PRIMARY};
     background: transparent;
 }}
 QLabel#RowPoints {{
-    font-size: 12px;
+    font-size: 13px;
     color: {TEXT_SECONDARY};
     background: transparent;
 }}
@@ -1297,25 +1297,25 @@ QLabel#RowBadge {{
     background: {DESIGN_GREEN};
     color: #FFFFFF;
     border-radius: 999px;
-    padding: 2px 8px;
-    font-size: 11px;
+    padding: 3px 10px;
+    font-size: 12px;
 }}
 QLabel#RowBadgeViewing {{
     background: {BG_CARD};
     color: {DESIGN_BLUE_DARK};
     border: 1px solid {DESIGN_BLUE_LINE};
     border-radius: 999px;
-    padding: 2px 8px;
-    font-size: 11px;
+    padding: 3px 10px;
+    font-size: 12px;
 }}
 QLabel#RowNoteLogin {{
     color: {DESIGN_GREEN_DARK};
-    font-size: 11px;
+    font-size: 12px;
     background: transparent;
 }}
 QLabel#RowNoteViewing {{
     color: {DESIGN_BLUE_DARK};
-    font-size: 11px;
+    font-size: 12px;
     background: transparent;
 }}
 QPushButton#RowSwitch {{
@@ -1323,8 +1323,8 @@ QPushButton#RowSwitch {{
     border: 1px solid {DESIGN_GREEN_LINE};
     color: {DESIGN_GREEN_DARK};
     border-radius: 9px;
-    padding: 0 12px;
-    font-size: 12px;
+    padding: 0 15px;
+    font-size: 13px;
 }}
 QPushButton#RowSwitch:hover {{
     background: {DESIGN_GREEN_BG};
@@ -1359,7 +1359,7 @@ QLabel#AcctPreviewText {{
 QFrame#AcctDetail {{
     background: {BG_CARD};
     border: 1px solid {CARD_BORDER};
-    border-radius: 12px;
+    border-radius: 16px;
 }}
 QLabel#AcctDetailName {{
     font-size: 18px;
@@ -1372,30 +1372,28 @@ QLabel#AcctDetailSub {{
     color: {TEXT_MUTED};
     background: transparent;
 }}
-QFrame#AcctPoints {{
-    background: {BG_CARD};
-    border: 1px solid {CARD_BORDER};
-    border-radius: 10px;
+QWidget#AcctPoints {{
+    background: transparent;
+    border: none;
 }}
 QLabel#AcctTotalCaption {{
-    font-size: 12px;
-    color: {TEXT_MUTED};
+    font-size: 13px;
+    color: {TEXT_SECONDARY};
     background: transparent;
 }}
 QLabel#AcctTotal {{
-    font-size: 30px;
+    font-size: 28px;
     font-weight: 700;
     color: {TEXT_PRIMARY};
     background: transparent;
 }}
 QLabel#AcctExpTitle {{
-    font-size: 14px;
-    font-weight: 600;
-    color: {TEXT_PRIMARY};
+    font-size: 13px;
+    color: {TEXT_SECONDARY};
     background: transparent;
 }}
 QLabel#AcctExpSub {{
-    font-size: 12px;
+    font-size: 13px;
     color: {TEXT_MUTED};
     background: transparent;
 }}
@@ -1424,8 +1422,10 @@ QPushButton#AcctPrimary {{
     background: {PRIMARY};
     border: 1px solid {PRIMARY};
     color: #FFFFFF;
-    border-radius: 9px;
-    font-size: 13px;
+    border-radius: 12px;
+    padding: 12px;
+    font-size: 15px;
+    font-weight: 600;
 }}
 QPushButton#AcctPrimary:hover {{
     background: {PRIMARY_HOVER};
@@ -1436,22 +1436,46 @@ QPushButton#AcctPrimary:disabled {{
     border-color: {CARD_BORDER};
     color: {TEXT_TERTIARY};
 }}
-QFrame#AcctDanger {{
+QFrame#AcctActions {{
     background: transparent;
-    border-top: 1px solid {CARD_BORDER};
+    border-top: 1px solid {DESIGN_LINE};
     border-radius: 0;
 }}
-QLabel#AcctDangerTitle {{
+/* 次操作弱填充：积分=绿、Token=琥珀，移出收敛为文字链接 */
+QPushButton#AcctPointsBtn {{
+    background: {DESIGN_GREEN_BG};
+    border: 1px solid #BFE6CF;
+    color: {DESIGN_GREEN_DARK};
+    border-radius: 9px;
     font-size: 13px;
-    font-weight: 600;
-    color: {DANGER};
-    background: transparent;
 }}
-QLabel#AcctDangerDesc {{
-    font-size: 12px;
-    color: {TEXT_MUTED};
-    background: transparent;
+QPushButton#AcctPointsBtn:hover {{
+    background: #E2F3E7;
 }}
+QPushButton#AcctTokenBtn {{
+    background: #FFF6EC;
+    border: 1px solid #F2C88C;
+    color: {WARN};
+    border-radius: 9px;
+    font-size: 13px;
+}}
+QPushButton#AcctTokenBtn:hover {{
+    background: #FFEFDD;
+}}
+QPushButton#AcctRemoveLink {{
+    background: transparent;
+    border: none;
+    color: #D6483B;
+    font-size: 13px;
+    padding: 0 10px;
+}}
+QPushButton#AcctRemoveLink:hover {{
+    text-decoration: underline;
+}}
+QPushButton#AcctRemoveLink:disabled {{
+    color: {TEXT_TERTIARY};
+}}
+/* 弹窗确认按钮沿用红描边，与详情里的移出文字链是同一个动作 */
 QPushButton#AcctRemove {{
     background: {BG_CARD};
     border: 1px solid {DANGER};
@@ -1468,16 +1492,7 @@ QPushButton#AcctRemove:disabled {{
     color: {TEXT_TERTIARY};
     background: {BG_HOVER};
 }}
-QFrame#AcctConfirm {{
-    background: {DANGER_SOFT};
-    border: 1px solid #F5C2BC;
-    border-radius: 10px;
-}}
-QLabel#AcctConfirmText {{
-    font-size: 12px;
-    color: {TEXT_PRIMARY};
-    background: transparent;
-}}
+/* 「移出账号」的二次确认已改为弹窗（RemoveAccountDialog），行内确认条的样式随之下线 */
 /* ---- 账号页旧版卡片样式已随「列表 + 详情」改版下线，只留仍在用的公共项 ---- */
 QLabel#AcctSummary {{
     font-size: 14px;

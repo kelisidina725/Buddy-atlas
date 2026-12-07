@@ -36,6 +36,8 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
+    QDialog,
+    QDialogButtonBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -75,10 +77,10 @@ _SHOW_SHARE_OPTION = False
 # 逻辑、模块与 align_requested 信号接线全部保留，改回 True 即恢复入口。
 _SHOW_ALIGN_OPTION = False
 
-AVATAR_SIZE = 42
-ROW_HEIGHT = 100
-DETAIL_AVATAR = 50
-LIST_WIDTH = 372
+AVATAR_SIZE = 40
+ROW_HEIGHT = 98
+DETAIL_AVATAR = 46
+LIST_WIDTH = 360
 EXPIRE_ROWS = 7
 
 
@@ -120,8 +122,10 @@ class AccountRow(QFrame):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(12, 10, 12, 10)
-        outer.setSpacing(6)
+        # 卡片 padding：左右按设计稿 18/16，上下略收 2/4px，
+        # 让 1114×720 下四张卡完整落在一屏内（行数一多仍走列表滚动）
+        outer.setContentsMargins(18, 12, 16, 8)
+        outer.setSpacing(8)
 
         top = QHBoxLayout()
         top.setSpacing(12)
@@ -298,6 +302,69 @@ class AccountRow(QFrame):
         super().mousePressEvent(event)
 
 
+class RemoveAccountDialog(QDialog):
+    """移出账号的确认弹窗。
+
+    「移出」只改本工具的显示名单，不动任何数据，所以不需要打字确认；
+    但这两个字很容易被读成「删除账号」，弹窗把「数据一条不动 / 可恢复」
+    放在首屏正文里，按钮也只是描边红，不用实心红。
+    """
+
+    def __init__(self, name: str, uid: str, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("移出账号")
+        self.setModal(True)
+        self.setFixedWidth(440)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 20, 20, 16)
+        layout.setSpacing(12)
+
+        head = QLabel(f"把「{name or uid}」移出账号页？")
+        head.setWordWrap(True)
+        head.setStyleSheet("font-size:14px;font-weight:600;")
+        layout.addWidget(head)
+
+        meta = QLabel(f"账号 {accounts_mod.short_uid(uid)}")
+        meta.setStyleSheet(f"font-size:11px;color:{TEXT_TERTIARY};")
+        layout.addWidget(meta)
+
+        note = QLabel(
+            "只改变本工具的显示：凭据、会话、客户端数据一条都不会动，"
+            "也不影响客户端的登录身份。"
+        )
+        note.setWordWrap(True)
+        note.setStyleSheet(f"font-size:12px;color:{TEXT_SECONDARY};")
+        layout.addWidget(note)
+
+        tips = QLabel(
+            "• 之后可在账号页页脚「已移出 N 个 · 恢复」里一键请回\n"
+            "• 移出期间不参与签到，也不进刷新积分名单"
+        )
+        tips.setWordWrap(True)
+        tips.setStyleSheet(f"font-size:12px;color:{TEXT_MUTED};")
+        layout.addWidget(tips)
+
+        layout.addSpacing(4)
+
+        buttons = QDialogButtonBox()
+        self.btn_cancel = buttons.addButton("取消", QDialogButtonBox.ButtonRole.RejectRole)
+        self.btn_cancel.setObjectName("AcctSecondary")
+        self.btn_cancel.setFixedHeight(34)
+        self.btn_cancel.setAutoDefault(False)
+        self.btn_cancel.setDefault(True)
+
+        self.btn_ok = buttons.addButton("移出账号", QDialogButtonBox.ButtonRole.AcceptRole)
+        self.btn_ok.setObjectName("AcctRemove")
+        self.btn_ok.setFixedHeight(34)
+        self.btn_ok.setAutoDefault(False)
+        self.btn_ok.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        self.btn_cancel.clicked.connect(self.reject)
+        self.btn_ok.clicked.connect(self.accept)
+        layout.addWidget(buttons)
+
+
 class AccountDetail(QFrame):
     """右侧详情：身份 → 积分与到期明细 → 动作 → 移出账号。"""
 
@@ -315,10 +382,10 @@ class AccountDetail(QFrame):
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
         outer = QVBoxLayout(self)
-        # 底边留 12 而不是 20：内容正好比视口高一点点时会常驻一条竖向滚动条，
-        # 那条滚动条什么也滚不动，纯粹是视觉噪音
-        outer.setContentsMargins(20, 20, 20, 12)
-        outer.setSpacing(16)
+        # 设计稿：详情 padding 18px 20px。主体吃掉剩余高度，操作区钉在底部，
+        # 这样 1114×720 下次操作与移出入口不会再被挤出视口。
+        outer.setContentsMargins(18, 20, 20, 18)
+        outer.setSpacing(14)
 
         # ---- 空态：没选中任何账号时只显示这一句
         self.lbl_empty = QLabel("还没有识别到账号\n可以用右上角「添加账号」收一个")
@@ -328,11 +395,13 @@ class AccountDetail(QFrame):
         outer.addWidget(self.lbl_empty)
 
         self.body = QWidget()
+        self.body.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
+        )
         v = QVBoxLayout(self.body)
         v.setContentsMargins(0, 0, 0, 0)
-        v.setSpacing(16)
-        outer.addWidget(self.body)
-        outer.addStretch(1)
+        v.setSpacing(14)
+        outer.addWidget(self.body, 1)
 
         # ---- 预览横幅：仅查看时出现，明确「数据换了、登录身份没换」
         self.preview_banner = QFrame()
@@ -377,18 +446,15 @@ class AccountDetail(QFrame):
         head.addLayout(names, 1)
         v.addLayout(head)
 
-        # ---- 积分 + 到期明细
-        card = QFrame()
+        # ---- 积分 + 到期明细：设计稿里是平铺两栏，不是带边框的卡片
+        card = QWidget()
         card.setObjectName("AcctPoints")
-        card.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         grid = QGridLayout(card)
-        grid.setContentsMargins(18, 18, 18, 18)
-        grid.setHorizontalSpacing(18)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(36)
         grid.setVerticalSpacing(0)
         grid.setColumnStretch(1, 1)
-        # 左栏按原型留足 200：积分大字和「积分到期」挤在一起时，30px 的数字
-        # 会被右栏顶回去，视觉上退化成和正文一样大
-        grid.setColumnMinimumWidth(0, 200)
+        grid.setColumnMinimumWidth(0, 168)
 
         total_box = QVBoxLayout()
         total_box.setSpacing(6)
@@ -414,8 +480,20 @@ class AccountDetail(QFrame):
         exp_box.addLayout(exp_head)
 
         self.exp_list = QVBoxLayout()
+        self.exp_list.setContentsMargins(0, 0, 0, 0)
         self.exp_list.setSpacing(6)
-        exp_box.addLayout(self.exp_list)
+        # 逐批明细可能几十条：列表自己滚，不把整页撑出滚动条
+        exp_host = QWidget()
+        exp_host.setLayout(self.exp_list)
+        self.exp_scroll = QScrollArea()
+        self.exp_scroll.setWidgetResizable(True)
+        self.exp_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.exp_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.exp_scroll.setStyleSheet(
+            "QScrollArea{background:transparent;border:none;}"
+        )
+        self.exp_scroll.setWidget(exp_host)
+        exp_box.addWidget(self.exp_scroll, 1)
 
         exp_foot = QHBoxLayout()
         self.exp_later = QLabel("")
@@ -427,24 +505,31 @@ class AccountDetail(QFrame):
         exp_foot.addWidget(self.exp_checked)
         exp_box.addLayout(exp_foot)
         grid.addLayout(exp_box, 0, 1)
-        v.addWidget(card)
+        v.addWidget(card, 1)
 
-        # ---- 动作
+        # ---- 钉底操作区：主操作整行 + 次操作一行（含移出文字链）
+        self.actions = QFrame()
+        self.actions.setObjectName("AcctActions")
+        self.actions.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        av = QVBoxLayout(self.actions)
+        av.setContentsMargins(0, 14, 0, 0)
+        av.setSpacing(10)
+
         self.btn_switch = QPushButton("切换到此账号")
         self.btn_switch.setObjectName("AcctPrimary")
         self.btn_switch.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_switch.setFixedHeight(40)
+        self.btn_switch.setFixedHeight(42)
         self.btn_switch.clicked.connect(
             lambda _checked=False: self.switch_requested.emit(self.uid)
         )
-        v.addWidget(self.btn_switch)
+        av.addWidget(self.btn_switch)
 
         action_row = QHBoxLayout()
-        action_row.setSpacing(12)
-        self.btn_refresh_credits = QPushButton("刷新积分")
-        self.btn_refresh_credits.setObjectName("AcctSecondary")
+        action_row.setSpacing(10)
+        self.btn_refresh_credits = QPushButton("↻ 刷新积分")
+        self.btn_refresh_credits.setObjectName("AcctPointsBtn")
         self.btn_refresh_credits.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_refresh_credits.setFixedHeight(38)
+        self.btn_refresh_credits.setFixedHeight(36)
         self.btn_refresh_credits.setToolTip(
             "只刷新这个账号的余额与到期明细（需该账号有明文凭据）"
         )
@@ -453,10 +538,10 @@ class AccountDetail(QFrame):
         )
         action_row.addWidget(self.btn_refresh_credits, 1)
 
-        self.btn_refresh_token = QPushButton("刷新 Token")
-        self.btn_refresh_token.setObjectName("AcctSecondary")
+        self.btn_refresh_token = QPushButton("↻ 刷新 Token")
+        self.btn_refresh_token.setObjectName("AcctTokenBtn")
         self.btn_refresh_token.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_refresh_token.setFixedHeight(38)
+        self.btn_refresh_token.setFixedHeight(36)
         self.btn_refresh_token.setToolTip(
             "用 refresh token 向官方续期登录态；仅对官方登录添加的账号可用"
         )
@@ -464,76 +549,23 @@ class AccountDetail(QFrame):
             lambda _checked=False: self.refresh_token_requested.emit(self.uid)
         )
         action_row.addWidget(self.btn_refresh_token, 1)
-        v.addLayout(action_row)
 
-        # ---- 移出账号（危险区）
-        danger = QFrame()
-        danger.setObjectName("AcctDanger")
-        danger.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        dv = QVBoxLayout(danger)
-        dv.setContentsMargins(0, 14, 0, 0)
-        dv.setSpacing(10)
-        drow = QHBoxLayout()
-        drow.setSpacing(12)
-        dtext = QVBoxLayout()
-        dtext.setSpacing(2)
-        dtitle = QLabel("移出账号")
-        dtitle.setObjectName("AcctDangerTitle")
-        dtext.addWidget(dtitle)
-        self.desc = QLabel(
-            "只从本工具账号页移出：凭据、会话、客户端数据都不会动，随时可以恢复。"
-        )
-        self.desc.setObjectName("AcctDangerDesc")
-        self.desc.setWordWrap(True)
-        dtext.addWidget(self.desc)
-        drow.addLayout(dtext, 1)
         self.btn_remove = QPushButton("移出账号")
-        self.btn_remove.setObjectName("AcctRemove")
+        self.btn_remove.setObjectName("AcctRemoveLink")
         self.btn_remove.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_remove.setFixedHeight(36)
         self.btn_remove.setToolTip("当前登录账号不能移出：移出后列表里就没有「谁登录着」了")
         self.btn_remove.clicked.connect(self._ask_confirm)
-        drow.addWidget(self.btn_remove, 0, Qt.AlignmentFlag.AlignTop)
-        dv.addLayout(drow)
-
-        # ---- 行内二次确认（不弹第二个窗口：弹窗会盖住列表）
-        self.confirm = QFrame()
-        self.confirm.setObjectName("AcctConfirm")
-        self.confirm.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        cv = QHBoxLayout(self.confirm)
-        cv.setContentsMargins(14, 12, 14, 12)
-        cv.setSpacing(12)
-        self.confirm_text = QLabel("")
-        self.confirm_text.setObjectName("AcctConfirmText")
-        self.confirm_text.setWordWrap(True)
-        cv.addWidget(self.confirm_text, 1)
-        self.btn_cancel = QPushButton("取消")
-        self.btn_cancel.setObjectName("AcctSecondary")
-        self.btn_cancel.setFixedHeight(34)
-        self.btn_cancel.clicked.connect(lambda: self.confirm.setVisible(False))
-        cv.addWidget(self.btn_cancel, 0)
-        self.btn_confirm = QPushButton("确认移出")
-        self.btn_confirm.setObjectName("AcctRemove")
-        self.btn_confirm.setFixedHeight(34)
-        self.btn_confirm.clicked.connect(self._do_remove)
-        cv.addWidget(self.btn_confirm, 0)
-        self.confirm.setVisible(False)
-        dv.addWidget(self.confirm)
-        v.addWidget(danger)
+        action_row.addWidget(self.btn_remove, 0)
+        av.addLayout(action_row)
+        outer.addWidget(self.actions, 0, Qt.AlignmentFlag.AlignBottom)
 
     # ------------------------------------------------------------ 交互
     def _ask_confirm(self) -> None:
         if not self.uid:
             return
-        self.confirm_text.setText(
-            f"确定把「{self.name.text()}」移出账号页？\n"
-            "只影响本工具的显示，凭据和会话一条都不会删。"
-        )
-        self.confirm.setVisible(True)
-
-    def _do_remove(self) -> None:
-        self.confirm.setVisible(False)
-        if self.uid:
+        dlg = RemoveAccountDialog(self.name.text(), self.uid, self.window())
+        if dlg.exec() == QDialog.DialogCode.Accepted:
             self.remove_requested.emit(self.uid)
 
     # ------------------------------------------------------------ 数据
@@ -549,16 +581,16 @@ class AccountDetail(QFrame):
     ) -> None:
         if info is None:
             self.uid = ""
-            self.confirm.setVisible(False)
             self.body.setVisible(False)
+            self.actions.setVisible(False)
             self.preview_banner.setVisible(False)
             self.lbl_empty.setVisible(True)
             return
         self.uid = info.uid
         self._login = bool(login)
         self.body.setVisible(True)
+        self.actions.setVisible(True)
         self.lbl_empty.setVisible(False)
-        self.confirm.setVisible(False)
 
         label = info.name or info.uid
         self.avatar.setText(label[:1] or "?")
@@ -597,8 +629,8 @@ class AccountDetail(QFrame):
         self.total.setText(credit.value_text if credit else "—")
         self._render_expiry(credit)
 
-        self.btn_switch.setEnabled(not login)
-        self.btn_switch.setText("当前账号" if login else "切换到此账号")
+        # 设计稿：当前账号不占整行禁用大按钮，直接不显示
+        self.btn_switch.setVisible(not login)
         # 当前登录账号不能移出：移出后列表里就没有「谁登录着」了
         self.btn_remove.setEnabled(not login)
 
@@ -764,9 +796,9 @@ class AccountsPage(HeadedPage):
         lg.setContentsMargins(20, 0, 20, 0)
         lg.setSpacing(22)
         for obj, text in (
-            ("AcctSwatchGreen", "绿色 · 当前登录身份：你的操作作用于此账号"),
-            ("AcctSwatchBlue", "蓝色虚线 · 仅查看：只预览数据，不改变登录身份"),
-            ("AcctSwatchPlain", "白底 · 其他账号：可切换"),
+            ("AcctSwatchGreen", "绿色 · 当前登录身份"),
+            ("AcctSwatchBlue", "蓝色虚线 · 仅查看（不改变登录身份）"),
+            ("AcctSwatchPlain", "白底 · 其他账号"),
         ):
             swatch = QLabel()
             swatch.setObjectName(obj)
@@ -791,7 +823,7 @@ class AccountsPage(HeadedPage):
             QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding
         )
         lp = QVBoxLayout(self.list_pane)
-        lp.setContentsMargins(10, 10, 10, 10)
+        lp.setContentsMargins(10, 8, 10, 8)
         lp.setSpacing(0)
 
         self.lbl_empty = QLabel("还没有识别到账号\n可以用右上角「添加账号」收一个")
@@ -835,7 +867,8 @@ class AccountsPage(HeadedPage):
         foot = QHBoxLayout()
         foot.setSpacing(10)
         self.lbl_foot = QLabel(
-            "「查看」只换筛选、不动登录身份；「移出账号」只是从本页隐藏，数据一条不动。"
+            "「查看」只换筛选、不动登录身份；「移出账号」只是从本页隐藏，"
+            "凭据、会话、客户端数据都不会动，随时可以恢复。"
         )
         self.lbl_foot.setObjectName("AcctFoot")
         foot.addWidget(self.lbl_foot, 1)
