@@ -83,6 +83,8 @@ from .. import restore as restore_mod
 from .. import switch as switch_mod
 from .. import cwd_map, uistate
 from .. import applog
+from .. import single_instance
+from .. import updater
 from .accounts_page import AccountsPage
 from .auth_watch import AuthWatcher
 from .backup_page import BackupPage
@@ -722,6 +724,19 @@ def checkin_headline(ok: int, already: int, attempted: int) -> str:
     return "本次没有任何账号能参与签到。"
 
 
+class _StartupUpdateWorker(QThread):
+    """启动时静默查一次版本。失败由调用方丢弃，不打扰用户。"""
+
+    ok = Signal(object)
+    bad = Signal(str)
+
+    def run(self) -> None:  # noqa: D102 - QThread 入口
+        try:
+            self.ok.emit(updater.fetch_latest())
+        except Exception as exc:  # noqa: BLE001 - 启动检查失败不该影响使用
+            self.bad.emit(str(exc) or type(exc).__name__)
+
+
 class MainWindow(QMainWindow):
     checkin_finished = Signal(object)
     refresh_credits_finished = Signal(object)
@@ -806,6 +821,10 @@ class MainWindow(QMainWindow):
         self._pending_batch = False
         self._batch_local_n = 0
         self._batch_backup_made = False
+        # 启动检查更新：窗口第一次显示后跑一次，失败静默；线程留在这里
+        # 便于关闭窗口时等它退出，避免 QThread 随窗口一起被销毁。
+        self._update_checked_once = False
+        self._update_checker: QThread | None = None
 
         self._build_ui()
         self._refresh()
@@ -913,6 +932,7 @@ class MainWindow(QMainWindow):
         self.overview_page.goto_config.connect(lambda: self._go(NAV_CONFIG))
         self.overview_page.goto_backup.connect(lambda: self._go(NAV_BACKUP))
         self.overview_page.goto_workspace.connect(lambda: self._go(NAV_WORKSPACE))
+        self.overview_page.goto_accounts.connect(lambda: self._go(NAV_ACCOUNTS))
         self.overview_page.import_package.connect(self._import_package)
         self.overview_page.export_package.connect(self._export_package)
         self.overview_page.export_logs.connect(self._export_logs)
@@ -1003,6 +1023,36 @@ class MainWindow(QMainWindow):
 
         dlg = UpdateDialog(self)
         dlg.exec()
+
+    def _check_update_on_startup(self) -> None:
+        """启动后静默查一次版本：查到新版才提示，失败什么都不做。
+
+        只读 GitHub 的 Release 元数据，不下载任何东西；线程跑完就丢，
+        不阻塞启动、不影响盘点。
+        """
+        if self._update_checker is not None and self._update_checker.isRunning():
+            return
+        self._update_checker = _StartupUpdateWorker(self)
+        self._update_checker.ok.connect(self._on_startup_update)
+        self._update_checker.bad.connect(lambda _reason: None)
+        self._update_checker.start()
+
+    def _on_startup_update(self, info: object) -> None:
+        if not isinstance(info, updater.ReleaseInfo):
+            return
+        local = updater.parse_version(__version__) or (0, 0, 0)
+        if not updater.is_newer(info.version, local):
+            return
+        label = ".".join(str(x) for x in info.version) if info.version else info.tag
+        self.lbl_update_banner.setText(
+            f"发现新版本 <b>v{label}</b>　"
+            f'<a href="{info.page_url}">Release 页面</a> · '
+            f'<a href="{info.portable_url}">免安装版 exe</a> · '
+            f'<a href="{info.installer_url}">安装包 Setup</a>'
+        )
+        self.update_banner.setVisible(True)
+        self.btn_update.setText(f"有新版本 v{label}")
+        self.btn_update.setToolTip("启动时查到新版本，点开查看 GitHub 下载地址")
 
     def _go(self, key: int) -> None:
         # 离开会话页时退出多选模式，避免勾选框与状态残留在别的页面背后
@@ -1257,6 +1307,32 @@ class MainWindow(QMainWindow):
         cv = QVBoxLayout(card)
         cv.setContentsMargins(0, 0, 0, 0)
         cv.setSpacing(0)
+
+        # 启动检查发现新版本时的内联提示：不弹模态框，三个入口都指向 GitHub。
+        # 与下面的批量删除横幅共用「Banner」这个对象名，但各占一行、互不影响。
+        self.update_banner = QFrame()
+        self.update_banner.setObjectName("Banner")
+        self.update_banner.setStyleSheet(
+            "background:#F2F6FE;border:1px solid #B9D2F6;border-radius:8px;"
+        )
+        ul = QHBoxLayout(self.update_banner)
+        ul.setContentsMargins(12, 8, 10, 8)
+        ul.setSpacing(8)
+        self.lbl_update_banner = QLabel()
+        self.lbl_update_banner.setTextFormat(Qt.TextFormat.RichText)
+        self.lbl_update_banner.setOpenExternalLinks(True)
+        self.lbl_update_banner.setWordWrap(True)
+        self.lbl_update_banner.setStyleSheet("font-size:12px;color:#2F66C4;")
+        ul.addWidget(self.lbl_update_banner, 1)
+        self.btn_update_banner_close = QPushButton("✕")
+        self.btn_update_banner_close.setObjectName("IconButtonGhost")
+        self.btn_update_banner_close.setFixedSize(20, 20)
+        self.btn_update_banner_close.clicked.connect(
+            lambda: self.update_banner.setVisible(False)
+        )
+        ul.addWidget(self.btn_update_banner_close)
+        self.update_banner.setVisible(False)
+        cv.addWidget(self.update_banner)
 
         # 批量删除成功后的内联横幅：替代第二个模态框，删除完直接回列表看结果
         self.batch_banner = QFrame()
@@ -2071,9 +2147,38 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "刷新 Token", result.message or "刷新失败")
 
     # ============================================================ 概览
+    def _overview_scope(self) -> tuple[str, str, bool]:
+        """概览「统计范围」的文案：账号名 + 成因说明 + 是否该转灰。
+
+        统计口径跟着 `_current_uid` 走（侧栏可以只读查看别的账号），而顶栏胶囊
+        显示的是**登录身份**。两者可能不是同一个账号 —— 不把这件事写出来，
+        用户就会把别人的数字当成自己的。
+        """
+        uid = self._current_uid
+        peers = [a.uid for a in self._accounts]
+        # 昵称缺失时 name_of 只给「本机账号 / 历史账号」，同机两个都叫「历史账号」
+        # 就分不出谁是谁 —— display() 撞名时才补短编号。
+        if uid == ALL_ACCOUNTS:
+            return f"全部账号（{len(self._accounts)} 个）", "下面四个数字合计所有账号", False
+        account_text = self._labels.display(uid, peers) or "未识别账号"
+        login_uid = self._account_login_uid()
+        if self._viewing_no_data_account():
+            note, muted = "本机暂无这个账号的数据，数字为 0 不是盘点漏了", True
+        elif self._needs_rescan(uid):
+            note, muted = "本次未盘点该账号，数字只含已盘点范围", True
+        elif login_uid and uid != login_uid:
+            login_name = self._labels.display(login_uid, peers) or "未识别账号"
+            note, muted = f"仅查看，客户端登录的是 {login_name}", True
+        else:
+            note, muted = "下面四个数字只统计这个账号", False
+        return account_text, note, muted
+
     def _refresh_overview(self) -> None:
+        account_text, scope_note, scope_muted = self._overview_scope()
         inv = self._inv
         if inv is None:
+            # 数字还是「—」，但范围先摆出来，别停在默认的「全部账号」上
+            self.overview_page.set_scope(account_text, scope_note, muted=scope_muted)
             return
         scoped = self._account_scoped()
         # 与页签「本地可见」同一个判据（见 _scope_bucket）：概览卡点进去
@@ -2107,9 +2212,6 @@ class MainWindow(QMainWindow):
             baseline = "从未同步"
 
         uid = self._current_uid
-        account_text = (
-            "全部账号" if uid == ALL_ACCOUNTS else self._labels.name_of(uid)
-        )
         self.overview_page.refresh(
             greeting_name=self._labels.name_of(uid) if uid != ALL_ACCOUNTS else "",
             today_backup_count=today_count,
@@ -2123,7 +2225,8 @@ class MainWindow(QMainWindow):
             backup_bytes=backup_bytes,
             client_running=bool(guard.running_client_processes()),
             account_text=account_text,
-            scope_text="当前账号" if self._scan_uid else "全部账号",
+            scope_note=scope_note,
+            scope_muted=scope_muted,
             snapshot_text=self._snapshot_text,
             baseline_text=baseline,
             sessions_bytes=sessions_bytes,
@@ -2139,8 +2242,19 @@ class MainWindow(QMainWindow):
         当前规模（单账号几十条、全账号百来条）全量渲染没有可感的延迟，
         真涨到几百条再引入虚拟滚动，而不是先加一个会出错的折中。
         """
-        self.card_view.set_records(self._rows)
+        self.card_view.set_records(self._rows, self._row_account_names())
         self._fill_table(self._rows)
+
+    def _row_account_names(self) -> dict[str, str] | None:
+        """「全部账号」时给每一行配账号名；单账号查看不重复标。
+
+        列表按工作空间分组、不按账号分组，几个账号的会话会混进同一组 ——
+        不标名字就看不出这条是谁的。单账号范围里每行都写同一个名字是噪声。
+        """
+        if self._current_uid != ALL_ACCOUNTS:
+            return None
+        peers = [a.uid for a in self._accounts]
+        return {u: self._labels.display(u, peers) for u in peers}
 
     def _wrap(self, inner: QWidget) -> QWidget:
         """给外面包一层带内边距的页面容器（配置页自己是纯控件，不带边距）。"""
@@ -2333,6 +2447,9 @@ class MainWindow(QMainWindow):
         #   账号卡「查看」另走 _view_account —— 那里会按该 uid 单独只读盘一次
         #   填出真实条数，但同样不换 _scan_uid、不改导出口径。
         self._apply_filter()
+        # 概览的四个数字按当前账号算，切完必须当场重算：等下次进页才更新，
+        # 用户会先在账号页看到「仅查看 元东」、再回概览看到还是别人的数字。
+        self._refresh_overview()
 
     def _needs_rescan(self, uid: str) -> bool:
         """该账号是否有本次盘点到的数据（没有就只能只读浏览）。
@@ -2557,7 +2674,13 @@ class MainWindow(QMainWindow):
         ignored_now = _ignored_count(scoped)
         unmapped_now = _unmapped_count(scoped)
         all_size = sum(r.jsonl_size or 0 for r in scoped)
-        sub_bits = [f"盘点 {len(scoped)} 条", f"可见 {visible_now}"]
+        scope_name = (
+            "全部账号"
+            if self._current_uid == ALL_ACCOUNTS
+            else (self._labels.display(self._current_uid, [a.uid for a in self._accounts])
+                  or "未识别账号")
+        )
+        sub_bits = [f"查看 {scope_name}", f"盘点 {len(scoped)} 条", f"可见 {visible_now}"]
         if dangling_now:
             sub_bits.append(f"空间悬空 {dangling_now}")
         if ignored_now:
@@ -4151,6 +4274,11 @@ class MainWindow(QMainWindow):
         # 没显示就 close 会把「算出来的尺寸」当用户偏好写进去。
         self._geometry_seen = True
         self._refresh_client_state()
+        # 启动检查只跑一次：等窗口真正显示后再起线程，避开启动阶段
+        # 盘点的磁盘峰值；查到新版走内联横幅，失败保持静默。
+        if not self._update_checked_once:
+            self._update_checked_once = True
+            QTimer.singleShot(1200, self._check_update_on_startup)
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt 命名
         """关闭窗口先问：彻底退出，还是收进托盘在后台继续跑。
@@ -4168,6 +4296,10 @@ class MainWindow(QMainWindow):
         勾过勾选框就把这次的选择记进偏好（`uistate.close_action`），
         下次直接按它行事、不再弹框；想改回来走「⋯ → 关闭窗口时恢复询问」。
         """
+        # 启动检查线程可能还在等网络：给它一点时间退出，避免窗口析构时
+        # QThread 仍在运行。1.5 秒拿不到就放弃等待，不拖慢关闭。
+        if self._update_checker is not None and self._update_checker.isRunning():
+            self._update_checker.wait(1500)
         if self._quit_allowed:
             self._remember_geometry()
             super().closeEvent(event)
@@ -4259,6 +4391,43 @@ class MainWindow(QMainWindow):
         self.show()
         self.raise_()
         self.activateWindow()
+
+    # ---------------------------------------------------- 单实例：被叫到前台
+    def bring_to_front(self) -> None:
+        """把已有窗口抬到前台。
+
+        最常见的触发是「以为没打开」——其实它收在托盘里，用户又点了一次图标。
+        托盘隐藏时 `isVisible()` 为 False，只 `raise_()` 屏幕上什么都不会变，
+        必须先走托盘还原（那里会把托盘图标一并收起，不留两枚图标）。
+        """
+        if not self.isVisible():
+            self._restore_from_tray()
+            return
+        # 有模态框开着（导入确认、删除确认…）就先抬它：把主窗口压到模态框上面，
+        # 用户看到的是「窗口出来了，但点不动」，而且会遮住真正等他确认的那一步。
+        modal = QApplication.activeModalWidget()
+        if modal is not None and modal is not self:
+            modal.raise_()
+            modal.activateWindow()
+            return
+        if self.isMinimized():
+            self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def nativeEvent(self, eventType, message):  # noqa: N802 - Qt 命名
+        """接住第二个实例发来的「请到前台」广播。
+
+        `wbsync/single_instance.py` 里第一个实例持有命名互斥量，后来的实例只发
+        这一条注册过的 Win32 消息就退出。只认这一条，其余消息原样交还 Qt ——
+        这是个逐消息调用的钩子，判断必须保持廉价（只读 MSG.message 一个字段）。
+        """
+        if eventType == b"windows_generic_MSG" and single_instance.message_matches(
+            int(message)
+        ):
+            self.bring_to_front()
+            return True, 0
+        return super().nativeEvent(eventType, message)
 
     def _hide_tray(self) -> None:
         if self._tray is not None:

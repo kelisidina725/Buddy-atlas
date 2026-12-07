@@ -335,9 +335,11 @@ class SessionRow(QFrame):
     double_clicked = Signal(object)
     check_toggled = Signal(object, bool)  # (record, 是否勾选)
 
-    def __init__(self, record: SessionRecord, indent: int = INDENT_ROW, parent=None) -> None:
+    def __init__(self, record: SessionRecord, indent: int = INDENT_ROW,
+                 account: str = "", parent=None) -> None:
         super().__init__(parent)
         self.record = record
+        self._account = account
         self.setObjectName("SessionRow")
         self.setFixedHeight(ROW_HEIGHT)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -380,8 +382,12 @@ class SessionRow(QFrame):
         text.addWidget(self._title)
 
         # ---- 第二行：相对时间（与客户端左栏写法一致，行内不重复空间名/日期）
+        # 「全部账号」范围下追加账号名：列表按工作空间分组，几个账号的会话会
+        # 混进同一组，不写名字就看不出这条是谁的。
         self._time_full = fmt_when(self.record.last_activity_at or self.record.updated_at)
-        self._meta_text = self._time_full
+        self._meta_text = (
+            f"{self._time_full} · {self._account}" if self._account else self._time_full
+        )
         self._meta = QLabel(self._meta_text)
         self._meta.setObjectName("RowVol")
         self._meta.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
@@ -398,12 +404,15 @@ class SessionRow(QFrame):
 
         self._apply_text()
         # cid 与完整路径不再占位，但比对时常常要抄，所以留在一处可查的地方
-        self.setToolTip(
-            f"{self.record.title or '(未命名会话)'}\n"
-            f"会话包 {self.record.cid}\n"
-            f"{self.record.cwd or self.record.sidebar_space or ''}\n"
-            f"{fmt_size(self.record.jsonl_size)} · {self._time_full}"
-        )
+        tip = [self.record.title or "(未命名会话)"]
+        if self._account:
+            tip.append(f"账号 {self._account}")
+        tip += [
+            f"会话包 {self.record.cid}",
+            self.record.cwd or self.record.sidebar_space or "",
+            f"{fmt_size(self.record.jsonl_size)} · {self._time_full}",
+        ]
+        self.setToolTip("\n".join(tip))
 
     def _apply_text(self) -> None:
         full = self.record.title or "(未命名会话)"
@@ -510,6 +519,8 @@ class SessionList(QScrollArea):
         self._checked: set[str] = set()
         self._selmode: bool = False
         self._bulk: bool = False
+        # cid 所属账号的显示名：只在「全部账号」范围下由上层注入，空表表示不标
+        self._account_names: dict[str, str] = {}
 
     # ---------------------------------------------------------- 数据
     def set_collapse_state(self, collapsed: set[str]) -> None:
@@ -526,7 +537,13 @@ class SessionList(QScrollArea):
         self._collapsed = set(collapsed or ())
         self._expanded = set(expanded or ())
 
-    def set_records(self, records: list[SessionRecord]) -> None:
+    def set_records(
+        self,
+        records: list[SessionRecord],
+        account_names: dict[str, str] | None = None,
+    ) -> None:
+        """重建列表。`account_names`（uid → 显示名）只在「全部账号」范围下传。"""
+        self._account_names = dict(account_names or {})
         for row in self._cards:
             row.setParent(None)
             row.deleteLater()
@@ -637,7 +654,7 @@ class SessionList(QScrollArea):
         return head
 
     def _add_row(self, record: SessionRecord, owner: str) -> None:
-        row = SessionRow(record, INDENT_ROW)
+        row = SessionRow(record, INDENT_ROW, account=self._account_text(record))
         row.clicked.connect(self._on_click)
         row.double_clicked.connect(self.card_activated.emit)
         row.check_toggled.connect(self._on_check_toggled)
@@ -647,6 +664,26 @@ class SessionList(QScrollArea):
         self._by_cid[record.cid] = row
         self._members[owner].append(row)
         self._owner[record.cid] = owner
+
+    def _account_text(self, record: SessionRecord) -> str:
+        """这一行归谁：DB 归属优先，其次侧边栏快照里的账号。
+
+        一条会话可能出现在多个账号的侧边栏（跨账号可见的副本），那时按名单
+        列出来 —— 只报第一个会把「共享」说成「独有」。
+        """
+        if not self._account_names:
+            return ""
+        uids: list[str] = [record.user_id] if record.user_id else []
+        for u in record.sidebar_uids:
+            if u and u not in uids:
+                uids.append(u)
+        names: list[str] = []
+        for u in uids:
+            name = self._account_names.get(u)
+            if name and name not in names:
+                names.append(name)
+        shown = "、".join(names[:2])
+        return shown + ("…" if len(names) > 2 else "")
 
     # ---------------------------------------------------------- 折叠
     def _visible_key(self, key: str, include_self: bool = True) -> bool:

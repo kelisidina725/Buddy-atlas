@@ -167,6 +167,7 @@ class OverviewPage(HeadedPage):
     goto_config = Signal()
     goto_backup = Signal()
     goto_workspace = Signal()
+    goto_accounts = Signal()
     import_package = Signal()
     export_package = Signal()
     export_logs = Signal()
@@ -246,6 +247,30 @@ class OverviewPage(HeadedPage):
         self.btn_banner.clicked.connect(self.goto_backup.emit)
         b.addWidget(self.btn_banner, 0, Qt.AlignmentFlag.AlignVCenter)
         v.addWidget(self.banner)
+
+        # ---- 统计范围条：四张卡的数字跟着账号走，范围必须和数字绑在一起。
+        # 页头副标题只有一行小字，且范围为「全部账号」时会写成「全部账号 · 全部账号」，
+        # 用户看不出这组数字属于谁。这里给一颗常驻胶囊 + 一句状态说明：
+        # 「仅查看」「本次未盘点」「本机暂无数据」都写在这，否则 0 会被读成盘点漏了。
+        scope = QHBoxLayout()
+        scope.setContentsMargins(0, 0, 0, 0)
+        scope.setSpacing(8)
+        lbl_scope = QLabel("统计范围")
+        lbl_scope.setObjectName("HintLabel")
+        scope.addWidget(lbl_scope, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.lbl_scope = QLabel("全部账号")
+        self.lbl_scope.setObjectName("PillOk")
+        scope.addWidget(self.lbl_scope, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.lbl_scope_note = ElidedLabel()
+        self.lbl_scope_note.setObjectName("HintLabel")
+        scope.addWidget(self.lbl_scope_note, 1)
+        self.btn_scope_switch = QPushButton("更换账号")
+        self.btn_scope_switch.setObjectName("LinkButton")
+        self.btn_scope_switch.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_scope_switch.setToolTip("去「账号」页选择要查看的账号")
+        self.btn_scope_switch.clicked.connect(self.goto_accounts.emit)
+        scope.addWidget(self.btn_scope_switch, 0, Qt.AlignmentFlag.AlignVCenter)
+        v.addLayout(scope)
 
         # ---- 四张统计卡
         self.card_sessions = StatCard("我的会话", "bubble")
@@ -361,6 +386,26 @@ class OverviewPage(HeadedPage):
         v.addLayout(foot)
 
     # ---------------------------------------------------------- 灌数据
+    def set_scope(self, account_text: str, note: str = "", *, muted: bool = False) -> None:
+        """只更新「统计范围」这一行。
+
+        盘点还没回来时也要调：数字还是「—」，但「这组数字属于谁」不能空着，
+        更不能停在默认的「全部账号」上 —— 启动那几秒里那就是一句假话。
+
+        `muted=True`（仅查看 / 未盘点 / 本机无数据）时胶囊转灰：绿色胶囊读作
+        「这就是你的范围」，而这类范围恰恰不是当前登录身份的数据。
+        """
+        account_text = account_text or "未识别账号"
+        self.lbl_scope.setText(account_text)
+        self.lbl_scope.setToolTip(f"当前统计范围：{account_text}")
+        name = "PillMuted" if muted else "PillOk"
+        if self.lbl_scope.objectName() != name:
+            self.lbl_scope.setObjectName(name)
+            self.lbl_scope.style().unpolish(self.lbl_scope)
+            self.lbl_scope.style().polish(self.lbl_scope)
+        self.lbl_scope_note.setText(note)
+        self._set_sub(f"统计范围：{account_text}")
+
     def refresh(
         self,
         *,
@@ -376,7 +421,8 @@ class OverviewPage(HeadedPage):
         backup_bytes: int,
         client_running: bool,
         account_text: str,
-        scope_text: str,
+        scope_note: str = "",
+        scope_muted: bool = False,
         snapshot_text: str = "",
         baseline_text: str = "",
         sessions_bytes: int = 0,
@@ -398,7 +444,7 @@ class OverviewPage(HeadedPage):
             bits.append("还没有自动备份记录")
         self.lbl_greet_sub.setText("，".join(bits))
 
-        self._set_sub(f"{scope_text} · {account_text}")
+        self.set_scope(account_text, scope_note, muted=scope_muted)
 
         size_text = fmt_size(sessions_bytes) if sessions_bytes else "—"
         # 横幅只有一种颜色：绿色 = 「一切照常」。客户端在跑不是异常（本工具就是

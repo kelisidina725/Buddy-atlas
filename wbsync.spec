@@ -110,9 +110,12 @@ STDLIB_EXCLUDES = [
     "lib2to3", "distutils", "setuptools", "pip", "wheel", "pkg_resources",
     "xmlrpc", "pdb", "cProfile", "pstats", "profile", "timeit",
     "asyncio", "multiprocessing", "socketserver",
-    "html", "imaplib", "smtplib",
+    "imaplib", "smtplib",
     "ftplib", "telnetlib", "xml.dom", "xml.sax",
 ]
+# ★ `html` **不能**排除：更新页的发布说明用 `html.escape` 转义行内标记
+#   （wbsync/ui/update_dialog.py 的 `_inline`）。排除后启动、盘点、自检全正常，
+#   只有点开「检查更新」那一刻才炸：ModuleNotFoundError: No module named 'html'。
 # ★ `concurrent` **不能**排除：`wbsync/copysession.py` 用
 #   `concurrent.futures.ThreadPoolExecutor` 并行复制会话正文。
 #   排除后打包出来的 exe 只有「点下复制会话」那一刻才会 ImportError ——

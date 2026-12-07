@@ -230,38 +230,44 @@ def _run_selftest() -> int:
         ).encode()
         _atom_info = _updater._parse_atom(_atom_xml)
         if (_atom_info.tag != "v1.2.3" or _atom_info.version != (1, 2, 3)
-                or _atom_info.source != "atom" or _atom_info.has_asset
+                or _atom_info.source != "atom"
+                or _atom_info.portable_url != _updater.fixed_asset_url(
+                    _updater.PORTABLE_ASSET
+                )
+                or _atom_info.installer_url != _updater.fixed_asset_url(
+                    _updater.INSTALLER_ASSET
+                )
                 or "发布说明" not in _atom_info.notes):
             raise AssertionError(f"Atom 降级解析异常：{_atom_info}")
         lines.append("updater: Atom 降级解析就绪（离线探针，未发起请求）")
 
-        # 更新渠道：Release 上同时挂 Setup 与免安装版两个 .exe，必须按渠道
-        # 精确取附件 —— 否则「取第一个 .exe」会随上传顺序变化，可能把安装包
-        # 当成可覆盖的单文件下给用户。这里离线验证选择逻辑与装法识别。
+        # 下载直链：API 有附件就取 browser_download_url，缺哪个就用固定地址
+        # 兜底。离线验证，确保界面给出的两个 GitHub 入口始终可用。
         _assets = [
-            {"name": "Buddy-atlas-Setup.exe", "browser_download_url": "https://x/s",
-             "size": 1, "digest": "sha256:aa"},
-            {"name": "Buddy-atlas.exe", "browser_download_url": "https://x/e",
-             "size": 2, "digest": "sha256:bb"},
+            {"name": "Buddy-atlas-Setup.exe", "browser_download_url": "https://x/s"},
+            {"name": "Buddy-atlas.exe", "browser_download_url": "https://x/e"},
         ]
-        _portable = _updater._pick_asset(_assets, _updater.CHANNEL_PORTABLE)
-        _installer = _updater._pick_asset(_assets, _updater.CHANNEL_INSTALLER)
-        if (_portable or {}).get("name") != _updater.PORTABLE_ASSET:
-            raise AssertionError(f"免安装版渠道取错附件：{_portable}")
-        if (_installer or {}).get("name") != _updater.INSTALLER_ASSET:
-            raise AssertionError(f"安装版渠道取错附件：{_installer}")
-        if _updater._pick_asset(_assets[:1], _updater.CHANNEL_PORTABLE) is not None:
-            raise AssertionError("只有安装包时不该把它当成免安装版")
-        if _updater._select_asset(_assets[:1], _updater.CHANNEL_PORTABLE)[1] != _updater.CHANNEL_INSTALLER:
-            raise AssertionError("只有安装包时没回退到安装版渠道")
-        if _updater._select_asset(_assets[1:], _updater.CHANNEL_INSTALLER)[1] != _updater.CHANNEL_PORTABLE:
-            raise AssertionError("只有 exe 时没回退到免安装版渠道")
-        if _updater._select_asset([], _updater.CHANNEL_PORTABLE)[0] is not None:
-            raise AssertionError("没有附件时不该选出任何东西")
-        _ch = _updater.detect_channel()
-        if _ch not in (_updater.CHANNEL_PORTABLE, _updater.CHANNEL_INSTALLER):
-            raise AssertionError(f"装法识别结果非法：{_ch}")
-        lines.append(f"updater: 双渠道就绪（当前识别为 {_updater.CHANNEL_LABELS[_ch]}）")
+        _portable_url, _installer_url = _updater._links_from_assets(_assets)
+        if (_portable_url, _installer_url) != ("https://x/e", "https://x/s"):
+            raise AssertionError(f"附件直链取错：{_portable_url} / {_installer_url}")
+        _only_portable, _missing_setup = _updater._links_from_assets(_assets[1:])
+        if (_only_portable != "https://x/e"
+                or _missing_setup != _updater.fixed_asset_url(
+                    _updater.INSTALLER_ASSET
+                )):
+            raise AssertionError("缺安装包时没有回退到固定下载地址")
+        if _updater.fixed_asset_url(_updater.PORTABLE_ASSET) != (
+            "https://github.com/kelisidina725/Buddy-atlas/releases/latest/download/"
+            "Buddy-atlas.exe"
+        ):
+            raise AssertionError("固定下载地址格式不对")
+        if (_updater.parse_version("v1.2.3") != (1, 2, 3)
+                or _updater.parse_version("1.2") != (1, 2, 0)
+                or _updater.is_newer((1, 2, 3), (1, 2, 2)) is not True
+                or _updater.is_newer((1, 2, 2), (1, 2, 3)) is not False
+                or _updater.is_newer(None, (1, 2, 3)) is not False):
+            raise AssertionError("版本比较逻辑异常")
+        lines.append("updater: 版本比较与下载直链就绪（离线探针，未发起请求）")
 
         # 本机账号对齐（并集）与 settings.json 行为开关
         from wbsync import align as _align
@@ -289,7 +295,9 @@ def _run_selftest() -> int:
         # 让这类漏发布在打包产物里就能被自检抓住。
         from wbsync.ui import main_window as _mw
 
-        _need_workers = ("PlanWorker", "ImportWorker", "CloseClientWorker")
+        _need_workers = (
+            "PlanWorker", "ImportWorker", "CloseClientWorker", "_StartupUpdateWorker"
+        )
         _missing_workers = [n for n in _need_workers if not hasattr(_mw, n)]
         if _missing_workers:
             raise RuntimeError(
@@ -387,6 +395,35 @@ def _run_selftest() -> int:
             _time.sleep(0.05)
         app.processEvents()
         lines.append(f"ui: 主界面 {win.table.rowCount()} 行，导航 {win.pages.count()} 页")
+
+        # 启动检查的回调链：伪造一个更新结果，验证横幅与侧栏按钮都会响应。
+        # 纯内存，不发请求；窗口没 show，所以用 isHidden 判显隐。
+        if (not win.update_banner.isHidden()
+                or not isinstance(win._update_checker, type(None))):
+            raise RuntimeError("启动检查的初始状态不对")
+        win._on_startup_update(_updater.ReleaseInfo(
+            tag="v99.0.0", version=(99, 0, 0), title="测试", page_url="https://x/p",
+            notes="", published_at="",
+            portable_url="https://x/e", installer_url="https://x/s",
+        ))
+        if win.update_banner.isHidden() or "有新版本" not in win.btn_update.text():
+            raise RuntimeError("启动检查发现新版本后没有提示")
+        lines.append("ui: 启动检查提示链路就绪")
+
+        # 更新页的发布说明是独立渲染（不用 QTextBrowser）。这条路径只在点开
+        # 「检查更新」时才走到，静态导入分析看不出问题 —— 这里离线构造一次，
+        # 同时验证两件事：标准库 `html` 在打包后可用（spec 曾把它排除，导致
+        # 点开就 ModuleNotFoundError: No module named 'html'），以及按行解析
+        # 出来的控件数与标题/条目一一对应。
+        from wbsync.ui.update_dialog import _NotesView as _NotesProbe
+
+        _notes_view = _NotesProbe()
+        _notes_view.set_text("## 本次更新\n\n- 第一条\n- 第二条\n")
+        _notes_n = sum(1 for i in range(_notes_view._box.count())
+                       if _notes_view._box.itemAt(i).widget() is not None)
+        if _notes_n != 3:
+            raise AssertionError(f"发布说明渲染出的控件数不对：{_notes_n}")
+        lines.append("ui: 发布说明独立渲染就绪（标题 1 + 条目 2）")
 
         # 签到汇总的口径要能被自检看见：「本次新签 4 / 此前已签 0」不能读成
         # 「今日总数为 0」，所以拿三种组合真跑一遍函数，而不是只看它存在。
@@ -683,6 +720,16 @@ def main() -> int:
 
     _set_taskbar_identity()
 
+    # 单实例：重复点图标只放一个进程进来。后来的实例只把已有窗口叫到前台就退出，
+    # 连盘点都不跑 —— 多开的那一个只会白扫一遍库、再叠一枚托盘图标。
+    # 放在 QApplication 之前：失败分支能更快退出，不建 Qt 应用。
+    from wbsync.single_instance import SingleInstance
+
+    guard = SingleInstance(APP_NAME)
+    if not guard.acquire():
+        guard.notify_existing()
+        return 0
+
     app = QApplication(sys.argv)
     # 应用级图标：QMessageBox、文件对话框等自建窗口都从这里继承。
     # 只给主窗口 setWindowIcon 的话，那些对话框的标题栏会是空白的。
@@ -693,7 +740,11 @@ def main() -> int:
     install_fast_tooltips()  # Qt 默认 700ms 才弹 tooltip，账号卡上的积分明细等不起
     win = MainWindow()
     win.show()
-    return app.exec()
+    try:
+        return app.exec()
+    finally:
+        # 进程退出时内核也会放掉互斥量，这里显式收一次，不依赖退出路径
+        guard.release()
 
 
 if __name__ == "__main__":

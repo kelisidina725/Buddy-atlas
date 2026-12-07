@@ -258,8 +258,8 @@ class AccountRow(QFrame):
             "改写登录凭据 → 重新启动"
         )
 
-        # hover 看逐批到期明细；会话数/最近使用并进同一个浮层，
-        # 行内不再铺三格统计（原型列表只留积分）
+        # hover 只留「编号 / 会话数 / 最近使用」：积分到期明细已在右侧详情里
+        # 平铺，行内再悬停一份重复信息，只会遮住下面的行。
         extra: list[str] = []
         if not info.has_local_data:
             extra.append("本机没有这个账号的数据（会话库、账号目录、凭据库都没有）")
@@ -277,7 +277,6 @@ class AccountRow(QFrame):
         tip = "\n".join(
             b for b in (
                 f"编号 {info.uid}",
-                credits.expiry_tooltip(credit, EXPIRE_ROWS),
                 *extra,
             ) if b
         )

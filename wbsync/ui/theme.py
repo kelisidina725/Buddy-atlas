@@ -123,8 +123,9 @@ def install_fast_tooltips(delay_ms: int = TOOLTIP_WAKEUP_MS) -> None:
     """把全局 tooltip 唤醒延迟从 Qt 的 700ms 压到 250ms。
 
     Qt 没有公开的 setter，`SH_ToolTip_WakeUpDelay` 只能通过 QProxyStyle 覆盖
-    `styleHint` 改返回值。窗口里「积分」格挂着逐批到期明细，700ms 的等待在
-    鼠标上体感就是「hover 半天不出来」，所以这里统一调快，而不是只管一个控件。
+    `styleHint` 改返回值。会话行、页签、账号卡上都挂着说明性 tooltip，700ms
+    的等待在鼠标上体感就是「hover 半天不出来」，所以这里统一调快，而不是只管
+    一个控件。
 
     基样式直接用当前 app.style()，两者同一份实现，换 style 不会改观感；
     用 property 做幂等，自检里重复调用不会套第二层代理。
