@@ -302,6 +302,12 @@ def _unmapped_count(rows) -> int:
     return sum(1 for r in rows if _needs_cloud(r))
 
 
+def _brief(text, limit: int = 80) -> str:
+    """把一句话原因压成单行并截断 —— 弹窗只留一条能读懂的理由。"""
+    flat = " ".join(str(text or "").split())
+    return flat if len(flat) <= limit else flat[: limit - 1] + "…"
+
+
 def _dangling_count(rows) -> int:
     """空间悬空：`space_id` 指向本机不存在的空间（跨机导入的副作用）。"""
     return sum(1 for r in rows if not r.is_deleted and r.space_dangling)
@@ -2008,9 +2014,11 @@ class MainWindow(QMainWindow):
             lines.append("失败：" + "、".join(
                 f"{name}（{error[:40]}）" for name, error in failed[:3]
             ))
-        QMessageBox.information(self, "一键签到", "\n".join(lines))
-        # 签到只改额度，卡片上的余额来自积分快照，必须重画才看得到新数字
+        # 签到只改额度，卡片上的余额来自积分快照，必须重画才看得到新数字。
+        # ★ 顺序同刷新积分：先把页面刷到终态，再弹汇总 —— 否则新余额要等
+        #   用户点掉弹窗才出现，看着像「签完了页面才刷新」。
         self._refresh(clear_cache=False)
+        QMessageBox.information(self, "一键签到", "\n".join(lines))
 
     def _run_refresh_credits(self, uid: str = "") -> None:
         """刷新积分：uid 空＝全部账号（工具栏），否则只刷这一个（详情面板）。
@@ -2056,8 +2064,13 @@ class MainWindow(QMainWindow):
             return
         if not self._begin_net_task("刷新积分"):
             return
-        self.accounts_page.btn_refresh_credits.setEnabled(False)
-        self.accounts_page.btn_refresh_credits.setText("  刷新中…")
+        page = self.accounts_page
+        page.btn_refresh_credits.setEnabled(False)
+        page.btn_refresh_credits.setText("  刷新中…")
+        # 从详情面板点进来时，那枚按钮也要立刻变成「刷新中…」：只置灰不给字，
+        # 用户会以为没点上（网络要跑几秒），这正是「点完先等等」的来源。
+        if uid:
+            page.detail.btn_refresh_credits.setText("↻ 刷新中…")
         self.refresh_credits_finished.connect(self._on_refresh_credits_done)
 
         def work() -> None:
@@ -2079,33 +2092,35 @@ class MainWindow(QMainWindow):
 
     def _on_refresh_credits_done(self, results: list) -> None:
         self._end_net_task()
-        self.accounts_page.btn_refresh_credits.setEnabled(True)
-        self.accounts_page.btn_refresh_credits.setText("  刷新积分")
+        page = self.accounts_page
+        page.btn_refresh_credits.setEnabled(True)
+        page.btn_refresh_credits.setText("  刷新积分")
+        page.detail.btn_refresh_credits.setText("↻ 刷新积分")
         try:
             self.refresh_credits_finished.disconnect(self._on_refresh_credits_done)
         except (TypeError, RuntimeError):
             pass
         ok = [r for r in results if r.status == "success"]
-        skipped = [r for r in results if r.status == "skipped"]
-        failed = [r for r in results if r.status == "error"]
-        lines = []
-        if ok:
-            lines.append(f"已刷新 {len(ok)} 个账号的积分。")
-        else:
-            lines.append("本次没有任何账号能刷新积分。")
-        if skipped:
-            by_reason: dict[str, list[str]] = {}
-            for r in skipped:
-                by_reason.setdefault(r.message or "原因未知", []).append(
-                    r.nickname or r.uid[:8]
-                )
-            lines.append(f"另有 {len(skipped)} 个账号未刷新：")
-            for reason, who in by_reason.items():
-                lines.append(f"· {'、'.join(who)}：{reason}")
-        for r in failed[:3]:
-            lines.append(f"失败：{r.nickname or r.uid[:8]}（{r.message[:40]}）")
-        QMessageBox.information(self, "刷新积分", "\n".join(lines))
+        bad = [r for r in results if r.status != "success"]
+        # ★ 先把页面刷到终态，再弹汇总：顺序反过来的话，用户守着「刷新中…」
+        #   等来的却是一个弹窗，新数字要等他点掉弹窗才出现 —— 看起来像
+        #   「刷新完了页面才刷新」。
         self._refresh(clear_cache=False)
+        if not bad:
+            text = "刷新成功"
+        else:
+            # 一句话结论 + 每个失败账号一行原因：不再分「未刷新」「失败」两段
+            lines = [
+                f"成功 {len(ok)} 个，失败 {len(bad)} 个" if ok else f"{len(bad)} 个账号刷新失败"
+            ]
+            for r in bad[:6]:
+                lines.append(
+                    f"· {r.nickname or r.uid[:8] or '未知账号'}：{_brief(r.message) or '原因未知'}"
+                )
+            if len(bad) > 6:
+                lines.append(f"…另有 {len(bad) - 6} 个")
+            text = "\n".join(lines)
+        QMessageBox.information(self, "刷新积分", text)
 
     def _run_refresh_token(self, uid: str) -> None:
         """单账号刷新 token：后台执行，结束汇总。"""
@@ -2115,6 +2130,9 @@ class MainWindow(QMainWindow):
 
         if not self._begin_net_task("刷新 Token"):
             return
+        # 与刷新积分同理：按钮自己报「刷新中…」，别只置灰
+        btn = self.accounts_page.detail.btn_refresh_token
+        btn.setText("↻ 刷新中…")
         self.refresh_token_finished.connect(self._on_refresh_token_done)
 
         def work() -> None:
@@ -2134,13 +2152,15 @@ class MainWindow(QMainWindow):
 
     def _on_refresh_token_done(self, result) -> None:
         self._end_net_task()
+        self.accounts_page.detail.btn_refresh_token.setText("↻ 刷新 Token")
         try:
             self.refresh_token_finished.disconnect(self._on_refresh_token_done)
         except (TypeError, RuntimeError):
             pass
         if result.status == "success":
-            QMessageBox.information(self, "刷新 Token", "登录态已续期。")
+            # 先落终态再提示，理由同刷新积分
             self._refresh(clear_cache=False)
+            QMessageBox.information(self, "刷新 Token", "登录态已续期。")
         elif result.status == "skipped":
             QMessageBox.information(self, "刷新 Token", result.message)
         else:

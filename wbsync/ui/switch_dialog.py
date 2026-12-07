@@ -154,6 +154,25 @@ class SwitchAccountDialog(QDialog):
             else 0
         )
         self._goto(start)
+        # 必须在 show 之前摆好位置（见 _center_on_parent）
+        self._center_on_parent()
+
+    def _center_on_parent(self) -> None:
+        """在 exec() 之前把窗口挪到父窗口正中。
+
+        不这么做的话，窗口会先由系统在默认位置（屏幕左上角）成像一帧，
+        Qt 再把它挪到中间 —— 用户看到的就是「角落闪一下空白窗」
+        （2026-12-07 反馈）。`move()` 会置上 WA_Moved，QDialog 的
+        `adjustPosition()` 之后就不再改写位置，也就不会再有第二次移动。
+        """
+        parent = self.parentWidget()
+        if parent is None:
+            return
+        geo = parent.frameGeometry()
+        self.move(
+            geo.center().x() - self.width() // 2,
+            geo.center().y() - self.height() // 2,
+        )
 
     def _chrome_height(self) -> int:
         """除了步骤内容之外，窗口还要占多高（标题 / 副标题 / 步骤条 / 底栏 + 间距）。
@@ -216,6 +235,10 @@ class SwitchAccountDialog(QDialog):
         if target == self.height():
             return
         self.resize(self.width(), target)
+        # 构造期（还没 show）不必重绘：此时 repaint 父窗口既无意义，
+        # 又会在窗口成像前多刷一帧，白白加一次闪白框的机会。
+        if not self.isVisible():
+            return
         # update() 只是把重绘排进队列，嵌套的 exec() 事件循环里可能一直不执行；
         # repaint() 是同步的。父窗口也要重画，否则腾出来的那块会留着旧像素。
         self.repaint()

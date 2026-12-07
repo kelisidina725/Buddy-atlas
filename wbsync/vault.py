@@ -170,6 +170,10 @@ class Vault:
         ★ 「有变化」的判据是 `account` 与 `auth` **两块内容的 JSON 全等**，
           不是时间戳：客户端每次启动都会重写认证文件（`lastRefreshTime` 变化），
           按 mtime 判会把库写成每启动一次更新一次，让「上次采集于」失去意义。
+
+        ★ 例外：库里已有「官方扫码登录」的明文条目、而客户端这次给的是信封时，
+          不覆盖 auth（只合并昵称 / 域名）—— 否则「扫码登一次就能刷新积分」会
+          随下一次启动或下一次切换账号悄悄失效。
         """
         rec = authfile.current_record(base, path)
         if rec is None:
@@ -196,6 +200,30 @@ class Vault:
             source=SOURCE_CLIENT,
         )
         old = self.entries.get(cred.uid)
+        # ★ 别让客户端的信封冲掉「官方扫码登录」留下的明文：信封只有本机这把钥匙
+        #   解得开，签到 / 刷新积分都拿不到；明文反而更通透 —— 客户端接受明文，
+        #   下次它自己重新封装。所以这一条只合并可读的昵称 / 域名，auth 块保持不动。
+        #   不合并昵称也不行：扫码时拿到的昵称可能比客户端快照里的更准。
+        if (
+            old is not None
+            and old.source == SOURCE_OAUTH
+            and old.token_form == "明文"
+            and authfile.is_envelope(cred.auth.get("accessToken"))
+        ):
+            touched = False
+            if cred.nickname and cred.nickname != old.nickname:
+                old.nickname = cred.nickname
+                touched = True
+            if cred.domain and not old.domain:
+                old.domain = cred.domain
+                touched = True
+            if touched and save:
+                try:
+                    self.save()
+                except OSError:
+                    pass
+            return old, False
+
         changed = (
             old is None
             or not _same_blocks(old, cred)

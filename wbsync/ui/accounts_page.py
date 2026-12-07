@@ -39,7 +39,6 @@ from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QFrame,
-    QGridLayout,
     QHBoxLayout,
     QLabel,
     QMenu,
@@ -142,7 +141,7 @@ class AccountRow(QFrame):
         self.name = QLabel()
         self.name.setObjectName("RowName")
         name_row.addWidget(self.name, 0, Qt.AlignmentFlag.AlignVCenter)
-        # 徽标跟在名字后面：设计稿里「当前账号 / 仅查看」是身份的一部分
+        # 徽标跟在名字后面：设计稿里「当前账号 / 正在查看」是身份的一部分
         self.badge = QLabel("")
         self.badge.setObjectName("RowBadge")
         self.badge.setVisible(False)
@@ -214,7 +213,7 @@ class AccountRow(QFrame):
             note, note_name = "登录身份：此账号", "RowNoteLogin"
             action, enabled = "使用中", False
         elif self._viewing:
-            text, name = "● 仅查看", "RowBadgeViewing"
+            text, name = "● 正在查看", "RowBadgeViewing"
             note, note_name = "预览不改变登录身份", "RowNoteViewing"
             action, enabled = "切换到此账号", True
         else:
@@ -402,23 +401,9 @@ class AccountDetail(QFrame):
         v.setSpacing(14)
         outer.addWidget(self.body, 1)
 
-        # ---- 预览横幅：仅查看时出现，明确「数据换了、登录身份没换」
-        self.preview_banner = QFrame()
-        self.preview_banner.setObjectName("AcctPreviewBanner")
-        self.preview_banner.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self.preview_banner.setVisible(False)
-        pv = QHBoxLayout(self.preview_banner)
-        pv.setContentsMargins(12, 10, 12, 10)
-        pv.setSpacing(10)
-        eye = QLabel("●")
-        eye.setObjectName("AcctPreviewEye")
-        pv.addWidget(eye, 0, Qt.AlignmentFlag.AlignTop)
-        self.preview_text = QLabel()
-        self.preview_text.setObjectName("AcctPreviewText")
-        self.preview_text.setWordWrap(True)
-        pv.addWidget(self.preview_text, 1)
-        v.addWidget(self.preview_banner)
-
+        # ---- 预览横幅已移除（2026-12-07）：蓝底卡 + 「正在查看」徽标 +
+        # 「预览不改变登录身份」已把「看的是谁、登录的是谁」说清楚，
+        # 详情顶部再压一条横幅只是重复，还把积分与到期明细往下推。
         # ---- 身份
         head = QHBoxLayout()
         head.setSpacing(14)
@@ -432,9 +417,14 @@ class AccountDetail(QFrame):
         name_row.setSpacing(10)
         self.name = QLabel()
         self.name.setObjectName("AcctDetailName")
+        # 姓名与徽标允许被压缩：名字长一点（「克里斯蒂娜」）时它们的最小宽度会把
+        # 详情撑到视口之外，横向滚动条一出现，明细区就少 10px 高、再引出纵向
+        # 滚动条 —— 边看两个账号边看数字列左右跳。让它们可压缩，整块宽度就稳了。
+        self.name.setMinimumWidth(1)
         name_row.addWidget(self.name, 0)
         self.badge = QLabel("当前账号")
         self.badge.setObjectName("RowBadge")
+        self.badge.setMinimumWidth(1)
         self.badge.setVisible(False)
         name_row.addWidget(self.badge, 0, Qt.AlignmentFlag.AlignVCenter)
         name_row.addStretch(1)
@@ -442,30 +432,24 @@ class AccountDetail(QFrame):
         self.sub = QLabel()
         self.sub.setObjectName("AcctDetailSub")
         names.addWidget(self.sub)
+        # v2 决定：头部不再显示摘要行（编号 / 会话数 / 最近使用），
+        # 这些信息改挂姓名 tooltip，把横向空间让给右侧的积分块。
+        self.sub.setVisible(False)
         head.addLayout(names, 1)
-        v.addLayout(head)
 
-        # ---- 积分 + 到期明细：设计稿里是平铺两栏，不是带边框的卡片
-        card = QWidget()
-        card.setObjectName("AcctPoints")
-        grid = QGridLayout(card)
-        grid.setContentsMargins(0, 0, 0, 0)
-        grid.setHorizontalSpacing(36)
-        grid.setVerticalSpacing(0)
-        grid.setColumnStretch(1, 1)
-        grid.setColumnMinimumWidth(0, 168)
-
-        total_box = QVBoxLayout()
-        total_box.setSpacing(6)
+        # 当前积分：移到身份行右侧，标签在上、数字在下，横向完整不换行
+        points = QVBoxLayout()
+        points.setSpacing(2)
         cap = QLabel("当前积分")
         cap.setObjectName("AcctTotalCaption")
-        total_box.addWidget(cap)
+        points.addWidget(cap, 0, Qt.AlignmentFlag.AlignRight)
         self.total = QLabel("—")
         self.total.setObjectName("AcctTotal")
-        total_box.addWidget(self.total)
-        total_box.addStretch(1)
-        grid.addLayout(total_box, 0, 0)
+        points.addWidget(self.total, 0, Qt.AlignmentFlag.AlignRight)
+        head.addLayout(points, 0)
+        v.addLayout(head)
 
+        # ---- 到期明细：占满详情整宽（积分已上移到身份行右侧）
         exp_box = QVBoxLayout()
         exp_box.setSpacing(8)
         exp_head = QHBoxLayout()
@@ -480,8 +464,10 @@ class AccountDetail(QFrame):
 
         self.exp_list = QVBoxLayout()
         self.exp_list.setContentsMargins(0, 0, 0, 0)
-        self.exp_list.setSpacing(6)
-        # 逐批明细可能几十条：列表自己滚，不把整页撑出滚动条
+        self.exp_list.setSpacing(8)
+        # 明细区自己滚：行数上限 7，但窗口一矮仍可能放不下。滚动条出现与否
+        # 会让视口窄 14px，所以「明细区高度」必须在两种状态下一致 —— 见下面
+        # 动作区里的 _switch_slot：当前账号虽不显示切换按钮，容器也占住它的高度。
         exp_host = QWidget()
         exp_host.setLayout(self.exp_list)
         self.exp_scroll = QScrollArea()
@@ -503,8 +489,7 @@ class AccountDetail(QFrame):
         self.exp_checked.setObjectName("AcctExpChecked")
         exp_foot.addWidget(self.exp_checked)
         exp_box.addLayout(exp_foot)
-        grid.addLayout(exp_box, 0, 1)
-        v.addWidget(card, 1)
+        v.addLayout(exp_box, 1)
 
         # ---- 钉底操作区：主操作整行 + 次操作一行（含移出文字链）
         self.actions = QFrame()
@@ -521,7 +506,17 @@ class AccountDetail(QFrame):
         self.btn_switch.clicked.connect(
             lambda _checked=False: self.switch_requested.emit(self.uid)
         )
-        av.addWidget(self.btn_switch)
+        # 当前账号不显示这个按钮（设计稿：不占整行禁用大按钮），但**高度必须占住**：
+        # 少这一行，明细区就比「看别的账号」高一截，滚动条只在一侧出现，
+        # 视口差 14px —— 两边的到期金额列会错位，用户会读成「宽度不一致」。
+        # 所以按钮装在一个容器里，容器高度始终等于按钮的自然高度（QSS 的 padding
+        # 会让实际高度大于 setFixedHeight(42) 的 42，因此不能写死数字）。
+        self._switch_slot = QWidget()
+        slot = QVBoxLayout(self._switch_slot)
+        slot.setContentsMargins(0, 0, 0, 0)
+        slot.setSpacing(0)
+        slot.addWidget(self.btn_switch)
+        av.addWidget(self._switch_slot)
 
         action_row = QHBoxLayout()
         action_row.setSpacing(10)
@@ -576,13 +571,11 @@ class AccountDetail(QFrame):
         login: bool = False,
         session_count: int | None = None,
         unscanned: bool = False,
-        login_name: str = "",
     ) -> None:
         if info is None:
             self.uid = ""
             self.body.setVisible(False)
             self.actions.setVisible(False)
-            self.preview_banner.setVisible(False)
             self.lbl_empty.setVisible(True)
             return
         self.uid = info.uid
@@ -597,17 +590,11 @@ class AccountDetail(QFrame):
             account_avatar_qss(login, DETAIL_AVATAR, viewing=not login)
         )
         self.name.setText(label)
-        self.badge.setText("当前账号" if login else "● 仅查看")
+        self.badge.setText("当前账号" if login else "● 正在查看")
         self.badge.setObjectName("RowBadge" if login else "RowBadgeViewing")
         self.badge.setVisible(True)
         self.badge.style().unpolish(self.badge)
         self.badge.style().polish(self.badge)
-        self.preview_banner.setVisible(not login)
-        if not login:
-            self.preview_text.setText(
-                f"正在预览「{label}」，当前登录身份仍是「{login_name or '本机登录账号'}」。"
-                "此页面仅展示数据；签到、刷新积分等操作需先切换账号。"
-            )
 
         bits = [accounts_mod.short_uid(info.uid)]
         if not info.has_local_data:
@@ -624,11 +611,16 @@ class AccountDetail(QFrame):
             bits.append(f"最近使用 {when}")
         self.sub.setText(" · ".join(bits))
         self.sub.setToolTip(f"编号 {info.uid}")
+        # 摘要行已隐藏，把「编号 / 会话数 / 最近使用」挂到姓名上，信息不丢
+        self.name.setToolTip(f"编号 {info.uid}\n" + " · ".join(bits[1:]))
 
         self.total.setText(credit.value_text if credit else "—")
         self._render_expiry(credit)
 
-        # 设计稿：当前账号不占整行禁用大按钮，直接不显示
+        # 设计稿：当前账号不占整行禁用大按钮，直接不显示（容器仍占住同样的高度，
+        # 否则明细区高度、进而宽度会随「看的是谁」变化）
+        self.btn_switch.ensurePolished()
+        self._switch_slot.setFixedHeight(self.btn_switch.sizeHint().height())
         self.btn_switch.setVisible(not login)
         # 当前登录账号不能移出：移出后列表里就没有「谁登录着」了
         self.btn_remove.setEnabled(not login)
@@ -667,6 +659,9 @@ class AccountDetail(QFrame):
             value.setObjectName("AcctExpAmount")
             h.addWidget(value, 0, Qt.AlignmentFlag.AlignRight)
             self.exp_list.addWidget(row)
+        # 行数少于可视高度时，多出来的空间必须留在末尾：不留的话 QLabel
+        # 的垂直策略会把每一行拉高，7 条明细摊满整页，行间距看着像 40px。
+        self.exp_list.addStretch(1)
         if len(batches) > EXPIRE_ROWS:
             self.exp_later.setText(f"…另有 {len(batches) - EXPIRE_ROWS} 批更晚到期")
         else:
@@ -788,7 +783,7 @@ class AccountsPage(HeadedPage):
         tools.addWidget(self.btn_add)
         v.addWidget(bar)
 
-        # ---- 状态图例：绿色=登录身份，蓝色虚线=仅查看，白底=其它账号
+        # ---- 状态图例：绿色=登录身份，蓝色虚线=正在查看，白底=其它账号
         legend = QFrame()
         legend.setObjectName("AcctLegend")
         lg = QHBoxLayout(legend)
@@ -796,7 +791,7 @@ class AccountsPage(HeadedPage):
         lg.setSpacing(22)
         for obj, text in (
             ("AcctSwatchGreen", "绿色 · 当前登录身份"),
-            ("AcctSwatchBlue", "蓝色虚线 · 仅查看（不改变登录身份）"),
+            ("AcctSwatchBlue", "蓝色虚线 · 正在查看（不改变登录身份）"),
             ("AcctSwatchPlain", "白底 · 其他账号"),
         ):
             swatch = QLabel()
@@ -961,9 +956,6 @@ class AccountsPage(HeadedPage):
             login=current is not None and current.uid == self._login_uid,
             session_count=self._counts.get(current.uid) if current is not None else None,
             unscanned=current is not None and current.uid in self._unscanned,
-            login_name=next(
-                (i.name or i.uid for i in self._infos if i.uid == self._login_uid), ""
-            ),
         )
 
     def _update_viewing(self) -> None:

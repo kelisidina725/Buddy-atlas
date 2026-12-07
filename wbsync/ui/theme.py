@@ -1342,21 +1342,6 @@ QPushButton#RowSwitch:disabled {{
     color: {DESIGN_GREEN_DARK};
     background: {BG_CARD};
 }}
-QFrame#AcctPreviewBanner {{
-    background: {DESIGN_BLUE_BG};
-    border: 1px solid {DESIGN_BLUE_LINE};
-    border-radius: 12px;
-}}
-QLabel#AcctPreviewEye {{
-    color: {DESIGN_BLUE};
-    font-size: 14px;
-    background: transparent;
-}}
-QLabel#AcctPreviewText {{
-    color: {DESIGN_BLUE_DARK};
-    font-size: 12px;
-    background: transparent;
-}}
 QFrame#AcctDetail {{
     background: {BG_CARD};
     border: 1px solid {CARD_BORDER};
@@ -1389,30 +1374,30 @@ QLabel#AcctTotal {{
     background: transparent;
 }}
 QLabel#AcctExpTitle {{
-    font-size: 13px;
+    font-size: 14px;
     color: {TEXT_SECONDARY};
     background: transparent;
 }}
 QLabel#AcctExpSub {{
-    font-size: 13px;
+    font-size: 14px;
     color: {TEXT_MUTED};
     background: transparent;
 }}
 QLabel#AcctExpRow {{
-    font-size: 13px;
+    font-size: 15px;
     color: {TEXT_SECONDARY};
     background: transparent;
     font-family: {TABULAR};
 }}
 QLabel#AcctExpAmount {{
-    font-size: 13px;
+    font-size: 15px;
     font-weight: 600;
     color: {TEXT_PRIMARY};
     background: transparent;
     font-family: {TABULAR};
 }}
 QLabel#AcctExpFoot, QLabel#AcctExpChecked {{
-    font-size: 12px;
+    font-size: 13px;
     color: {TEXT_MUTED};
     background: transparent;
 }}
