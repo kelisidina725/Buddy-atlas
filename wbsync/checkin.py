@@ -81,6 +81,19 @@ class Result:
     reward: float | None = None
 
 
+@dataclass(frozen=True)
+class DayStatus:
+    """账号列表展示用的今日签到状态（只读本机日志，不联网）。
+
+    state 取 signed / unsigned / unknown：
+      * signed   —— 今日有 success 或 already 记录；
+      * unsigned —— 今日有 error 或 skipped 记录（明确没签成）；
+      * unknown  —— 今日没有记录，不猜「官方未签」。
+    """
+    state: str
+    detail: str = ""
+
+
 def _direct_opener():
     return urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -397,6 +410,54 @@ def append_log(results: list[Result], base: str | Path | None = None) -> Path:
     tmp.write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
     tmp.replace(path)
     return path
+
+
+def today_status(base: str | Path | None = None) -> dict[str, DayStatus]:
+    """读今日签到结果，按 uid 取最新一条；没有记录的账号不在返回字典里。
+
+    账号列表据此显示「已签到 / 未签到 / 未查询」三态。这里只读
+    `wbsync-checkin-log.json`，不联网、不写盘，也不把「本机没签到记录」
+    当成「官方未签到」—— 用户可能在本工具之外签过。
+    """
+    path = paths.session_data_dir(base) / LOG_NAME
+    try:
+        rows = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return {}
+    if not isinstance(rows, list):
+        return {}
+
+    today = time.localtime()[:3]
+    latest: dict[str, tuple[float, DayStatus]] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        uid = _text(row.get("uid"))
+        ts = _number(row.get("ts"))
+        if not uid or ts is None:
+            continue
+        try:
+            when = time.localtime(ts / 1000)[:3]
+        except (OverflowError, OSError, ValueError):
+            continue
+        if when != today:
+            continue
+
+        result = _text(row.get("result"))
+        if result in ("success", "already"):
+            status = DayStatus("signed", "今日已签到（本工具记录）")
+        elif result in ("error", "skipped"):
+            reason = _text(row.get("error"))
+            detail = reason or (
+                "今日签到失败" if result == "error" else "今日未参与签到"
+            )
+            status = DayStatus("unsigned", detail)
+        else:
+            continue
+        prev = latest.get(uid)
+        if prev is None or ts >= prev[0]:
+            latest[uid] = (ts, status)
+    return {uid: item[1] for uid, item in latest.items()}
 
 
 def selftest_line() -> str:

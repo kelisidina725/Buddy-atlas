@@ -1309,6 +1309,30 @@ QLabel#RowBadgeViewing {{
     padding: 3px 10px;
     font-size: 12px;
 }}
+QLabel#RowCheckinDone {{
+    background: {DESIGN_GREEN_BG};
+    color: {DESIGN_GREEN_DARK};
+    border: 1px solid {DESIGN_GREEN_LINE};
+    border-radius: 999px;
+    padding: 2px 8px;
+    font-size: 12px;
+}}
+QLabel#RowCheckinTodo {{
+    background: {BG_CARD};
+    color: {TEXT_TERTIARY};
+    border: 1px solid {DESIGN_LINE};
+    border-radius: 999px;
+    padding: 2px 8px;
+    font-size: 12px;
+}}
+QLabel#RowCheckinUnknown {{
+    background: transparent;
+    color: {TEXT_TERTIARY};
+    border: 1px dashed {DESIGN_LINE};
+    border-radius: 999px;
+    padding: 2px 8px;
+    font-size: 12px;
+}}
 QLabel#RowNoteLogin {{
     color: {DESIGN_GREEN_DARK};
     font-size: 12px;

@@ -494,6 +494,45 @@ def _run_selftest() -> int:
         if "当前账号" not in probe_page.card(0).badge.text():
             raise RuntimeError("登录账号的徽标没出现")
         lines.append("ui: 账号页 列表 + 详情 + 空态 就绪")
+
+        # 今日签到三态：临时日志里造已签 / 未签 / 旧记录 / 无记录四种输入，
+        # 既验读取口径，也验徽标真能落到行尾。绝不动用户真实的签到记录。
+        import json as _json
+        import time as _time
+
+        from wbsync import checkin as _checkin_state
+
+        with _tempfile.TemporaryDirectory() as _state_tmp:
+            _log = Path(_state_tmp) / ".workbuddy" / _checkin_state.LOG_NAME
+            _log.parent.mkdir(parents=True, exist_ok=True)
+            _now_ms = int(_time.time() * 1000)
+            _log.write_text(_json.dumps([
+                {"ts": _now_ms, "uid": "u-signed", "result": "already"},
+                {"ts": _now_ms, "uid": "u-unsigned", "result": "error",
+                 "error": "状态查询失败"},
+                {"ts": _now_ms - 2 * 86400 * 1000, "uid": "u-old", "result": "success"},
+            ], ensure_ascii=False), encoding="utf-8")
+            _states = _checkin_state.today_status(base=_state_tmp)
+            if getattr(_states.get("u-signed"), "state", "") != "signed":
+                raise RuntimeError("今日已签记录没读成 signed")
+            if getattr(_states.get("u-unsigned"), "state", "") != "unsigned":
+                raise RuntimeError("今日失败记录没读成 unsigned")
+            if "u-old" in _states or "u-unknown" in _states:
+                raise RuntimeError("跨日记录或无记录被误算成今日状态")
+            probe_page.set_accounts(
+                [
+                    _AcctInfo("u-signed", "已签", "u-signed", False),
+                    _AcctInfo("u-unsigned", "未签", "u-unsigned", False),
+                    _AcctInfo("u-unknown", "未查", "u-unknown", False),
+                ],
+                login_uid="u-signed",
+                checkin_states=_states,
+            )
+            if [probe_page.card(i).checkin.text() for i in range(3)] != [
+                "已签到", "未签到", "未查询"
+            ]:
+                raise RuntimeError("账号行尾的签到三态徽标不对")
+        lines.append("ui: 签到状态 三态读取 + 行尾徽标 就绪")
         probe_page.set_accounts([], hidden_count=0)
 
         # 节流与互斥：只验规则，不发请求。这三个按钮是「联网任务进行中

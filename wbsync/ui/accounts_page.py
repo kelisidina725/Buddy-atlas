@@ -50,7 +50,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .. import accounts as accounts_mod, credits
+from .. import accounts as accounts_mod, checkin as checkin_mod, credits
 from . import icons
 from .format import human_ago
 from .page_base import HeadedPage
@@ -147,6 +147,9 @@ class AccountRow(QFrame):
         self.badge.setVisible(False)
         name_row.addWidget(self.badge, 0, Qt.AlignmentFlag.AlignVCenter)
         name_row.addStretch(1)
+        self.checkin = QLabel("未查询")
+        self.checkin.setObjectName("RowCheckinUnknown")
+        name_row.addWidget(self.checkin, 0, Qt.AlignmentFlag.AlignVCenter)
         info.addLayout(name_row)
         # 第二行兼作「积分」文案；uid_text() 走这里，保持旧只读接口可用
         self.uid_label = QLabel()
@@ -233,6 +236,25 @@ class AccountRow(QFrame):
         self.btn_switch.setText(action)
         self.btn_switch.setEnabled(enabled)
 
+    def set_checkin(self, state: str, detail: str = "") -> None:
+        """行尾三态徽标：已签到 / 未签到 / 未查询。
+
+        只读本机今日签到日志；「未查询」不是「未签到」，用户可能在别处签过。
+        """
+        labels = {
+            "signed": ("已签到", "RowCheckinDone"),
+            "unsigned": ("未签到", "RowCheckinTodo"),
+        }
+        text, name = labels.get(state or "", ("未查询", "RowCheckinUnknown"))
+        note = "状态来自本机今日签到记录"
+        if state == "unknown" or not state:
+            note += "；未查询表示本工具今天还没有签到记录"
+        self.checkin.setText(text)
+        self.checkin.setObjectName(name)
+        self.checkin.setToolTip(f"{detail}\n{note}" if detail else note)
+        self.checkin.style().unpolish(self.checkin)
+        self.checkin.style().polish(self.checkin)
+
     def set_data(
         self,
         info: accounts_mod.AccountInfo,
@@ -242,11 +264,16 @@ class AccountRow(QFrame):
         viewing: bool,
         unscanned: bool,
         session_count: int | None = None,
+        checkin_state: checkin_mod.DayStatus | None = None,
     ) -> None:
         self.uid = info.uid
         label = info.name or info.uid
         self.set_active(login)
         self.set_viewing(viewing)
+        self.set_checkin(
+            checkin_state.state if checkin_state is not None else "unknown",
+            checkin_state.detail if checkin_state is not None else "",
+        )
         self.avatar.setText(label[:1] or "?")
         self.name.setText(label)
         self.uid_label.setText(f"积分 {credit.value_text if credit else '—'}")
@@ -695,6 +722,8 @@ class AccountsPage(HeadedPage):
         self._counts: dict[str, int] = {}
         # 整页只读一次的积分快照，行与详情共用
         self._credits: dict[str, credits.Credit] = {}
+        # uid -> 今日签到状态（只读本机日志；缺项即「未查询」）
+        self._checkin_states: dict[str, checkin_mod.DayStatus] = {}
         self._login_uid = ""
         self._view_uid = ""
         self._share = False
@@ -895,12 +924,15 @@ class AccountsPage(HeadedPage):
         share: bool = False,
         unscanned: set[str] | None = None,
         hidden_count: int = 0,
+        checkin_states: dict[str, checkin_mod.DayStatus] | None = None,
     ) -> None:
         self._infos = list(infos)
         self._login_uid = login_uid or ""
         self._view_uid = view_uid or self._login_uid
         self._share = bool(share)
         self._hidden_count = max(0, int(hidden_count or 0))
+        # 今日签到状态只读一次，行重绘时沿用同一份结果
+        self._checkin_states = dict(checkin_states or {})
         # 这批 uid 尚未盘点：会话数不可知，必须显示「待盘点」而不是陈旧条数。
         self._unscanned = set(unscanned or ())
         # 账号列表变了就丢掉已不在册的计数，避免拿旧账号的数字糊在新行上
@@ -926,6 +958,7 @@ class AccountsPage(HeadedPage):
                 viewing=info.uid == self._view_uid and info.uid != self._login_uid,
                 unscanned=info.uid in self._unscanned,
                 session_count=self._counts.get(info.uid),
+                checkin_state=self._checkin_states.get(info.uid),
             )
             row.view_clicked.connect(self._select_view)
             row.switch_requested.connect(self.switch_requested.emit)
@@ -994,6 +1027,7 @@ class AccountsPage(HeadedPage):
                     viewing=uid == self._view_uid and uid != self._login_uid,
                     unscanned=uid in self._unscanned,
                     session_count=num,
+                    checkin_state=self._checkin_states.get(uid),
                 )
                 break
         if uid == self._view_uid:

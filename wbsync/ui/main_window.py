@@ -1790,6 +1790,8 @@ class MainWindow(QMainWindow):
 
     def _refresh_accounts_page(self) -> None:
         """把账号清单灌进「账号」页。没盘过就传空表 —— 页面自己显示空态。"""
+        from .. import checkin as checkin_mod
+
         self.accounts_page.set_accounts(
             self._accounts,
             login_uid=self._account_login_uid(),
@@ -1797,6 +1799,7 @@ class MainWindow(QMainWindow):
             share=self._share_data,
             unscanned={a.uid for a in self._accounts if self._needs_rescan(a.uid)},
             hidden_count=len(self._hidden_accounts()),
+            checkin_states=checkin_mod.today_status(),
         )
 
     # ------------------------------------------------------------ 移出账号页
