@@ -246,9 +246,7 @@ class AccountRow(QFrame):
             "unsigned": ("未签到", "RowCheckinTodo"),
         }
         text, name = labels.get(state or "", ("未查询", "RowCheckinUnknown"))
-        note = "状态来自本机今日签到记录"
-        if state == "unknown" or not state:
-            note += "；未查询表示本工具今天还没有签到记录"
+        note = "状态来自本工具今日签到记录（按本机日期，跨零点自动归零）"
         self.checkin.setText(text)
         self.checkin.setObjectName(name)
         self.checkin.setToolTip(f"{detail}\n{note}" if detail else note)

@@ -162,7 +162,15 @@ FunctionEnd
 
 ; 安装开始前关掉占用中的副本。放在这里而不是 .onInit：目录页可能改了 $INSTDIR，
 ; 只有到了安装页才拿得到最终路径；升级换目录时旧目录里的那份也要一并关闭。
+; 此外还要全局清理：便携版 exe 可能在任意目录运行，它持有单实例互斥量却跑着旧字节，
+; 不关掉会让新版启动即被挡（甚至 zlib 解压失败）。taskkill /IM 按镜像名精确匹配，
+; 不影响其它程序；单实例设计本来就只允许一份，关闭旧副本符合预期。
 Function InstFilesPagePre
+  ; 1) 全局清理所有同名进程（安装目录外的便携版副本也算）
+  nsExec::Exec 'taskkill /F /IM "${APP_EXE}"'
+  Pop $0
+  Sleep 1200
+  ; 2) 目录占用兜底：个别情况下 taskkill 未被授权，再用独占打开确认目标目录副本已释放
   StrCpy $R0 "$INSTDIR"
   Call CloseRunningAt
   ${If} $IsUpgrade == "1"

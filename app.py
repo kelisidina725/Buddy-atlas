@@ -195,6 +195,23 @@ def _run_selftest() -> int:
         lines.append(_checkin.selftest_line())
         lines.append(_credits_refresh.selftest_line())
         lines.append(_tokenrefresh.selftest_line())
+
+        # 单实例陈旧判定：产物级要证明版本比较与旧实例识别被打进 exe。
+        # 用注入的假标记/假进程，只读判定、不真终止任何进程。
+        from wbsync import single_instance as _single
+
+        _fake_rows = [type("P", (), {"pid": 4242, "stem": "buddy-atlas"})()]
+        _old = _single.stale_pids(
+            "1.22.0", marker={"pid": 4242, "version": "1.21.1", "exe": ""},
+            processes=_fake_rows,
+        )
+        _same = _single.stale_pids(
+            "1.22.0", marker={"pid": 4242, "version": "1.22.0", "exe": ""},
+            processes=_fake_rows,
+        )
+        if not (_old and not _same):
+            raise AssertionError("单实例陈旧判定异常")
+        lines.append("single_instance: 版本比较 + 旧实例识别就绪（旧版清退/同版本放过）")
         from wbsync import memory_pack as _memory_pack
 
         lines.append(_memory_pack.selftest_line())
@@ -766,8 +783,17 @@ def main() -> int:
 
     guard = SingleInstance(APP_NAME)
     if not guard.acquire():
-        guard.notify_existing()
-        return 0
+        # 已被占用：先判断占用者是不是陈旧实例（旧版本 / exe 被覆盖后的僵尸）。
+        # 这类进程持有互斥量却跑着旧字节，贸然放行会导致 zlib 解压错误；
+        # 能证明陈旧就终止它再抢一次锁，同版本实例则照旧只唤醒窗口。
+        retired = guard.retire_stale(__version__)
+        if retired and guard.acquire():
+            pass  # 旧实例已清退，本进程接管成为唯一实例
+        else:
+            guard.notify_existing()
+            return 0
+    # 写实例标记：后来者据此判断"占用者是新版本还是旧版本"
+    guard.write_marker(__version__)
 
     app = QApplication(sys.argv)
     # 应用级图标：QMessageBox、文件对话框等自建窗口都从这里继承。
@@ -784,6 +810,10 @@ def main() -> int:
     finally:
         # 进程退出时内核也会放掉互斥量，这里显式收一次，不依赖退出路径
         guard.release()
+        # 只清自己写的标记；强杀/崩溃留下的陈旧标记由后来者的版本判定绕过
+        from wbsync.single_instance import clear_marker
+
+        clear_marker()
 
 
 if __name__ == "__main__":

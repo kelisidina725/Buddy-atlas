@@ -33,7 +33,7 @@ from __future__ import annotations
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QEvent, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -773,6 +773,9 @@ class MainWindow(QMainWindow):
         except (OSError, ValueError):
             pass
         self._accounts: list[accounts_mod.AccountInfo] = []
+        # 签到徽标按「本地日期」读日志；工具常驻跨零点时列表不会自己重画，
+        # 会残留昨天的「已签到」。记下刷新当天的日期，窗口激活时比对。
+        self._checkin_day: tuple[int, int, int] = ()
         # 同一时刻只允许一个联网任务（签到 / 刷新积分 / 刷新 Token）
         self._net_busy = False
         self._bundle = None
@@ -1790,8 +1793,12 @@ class MainWindow(QMainWindow):
 
     def _refresh_accounts_page(self) -> None:
         """把账号清单灌进「账号」页。没盘过就传空表 —— 页面自己显示空态。"""
+        import time
+
         from .. import checkin as checkin_mod
 
+        # 记住这次刷新对应的本地日期，供跨天检测比对
+        self._checkin_day = time.localtime()[:3]
         self.accounts_page.set_accounts(
             self._accounts,
             login_uid=self._account_login_uid(),
@@ -1801,6 +1808,24 @@ class MainWindow(QMainWindow):
             hidden_count=len(self._hidden_accounts()),
             checkin_states=checkin_mod.today_status(),
         )
+
+    def _maybe_refresh_checkin_day(self) -> None:
+        """窗口重新激活时若已跨天，重读签到状态刷新账号页徽标。
+
+        签到状态按本地日期过滤，昨天的「已签到」跨零点后就该消失；工具常驻
+        后台时不会自己重画，所以借窗口激活这一刻补一次。只在账号页可见时
+        刷新，避免为一个看不见的页面重读日志。
+        """
+        import time
+
+        # 构造早期可能收到激活事件，此时 pages 还没建好
+        if not hasattr(self, "pages") or not hasattr(self, "_checkin_day"):
+            return
+        if self.pages.currentIndex() != NAV_ACCOUNTS:
+            return
+        if time.localtime()[:3] == self._checkin_day:
+            return
+        self._refresh_accounts_page()
 
     # ------------------------------------------------------------ 移出账号页
     def _hidden_accounts(self) -> set[str]:
@@ -4288,6 +4313,12 @@ class MainWindow(QMainWindow):
         QMessageBox.critical(self, "操作失败", msg)
 
     # ============================================================ 生命周期
+    def changeEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        super().changeEvent(event)
+        # 跨天后第一次把窗口带回前台：刷新账号页的今日签到徽标
+        if event.type() == QEvent.Type.WindowActivate:
+            self._maybe_refresh_checkin_day()
+
     def showEvent(self, event) -> None:
         super().showEvent(event)
         # resize 只设客户区，标题栏另算 —— 必须等窗口真正显示后按真实边框复核一次，
