@@ -296,6 +296,10 @@ def plan_switch(
         plan.warnings.extend(plan.copy_plan.warnings)
         if plan.copy_plan.same_account:
             plan.copy_plan = None
+        else:
+            # 与切换对话框预览同口径：目标账号已有同一段对话的旧版本时，
+            # 把增量追加进那条，不再新建第二条会话。
+            align.annotate_appends(plan.copy_plan, target_uid, base)
 
     if sync_delete:
         plan.deletion_plan = deletionsync.plan_sync(base)
