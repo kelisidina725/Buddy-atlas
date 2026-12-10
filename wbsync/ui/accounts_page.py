@@ -84,11 +84,20 @@ EXPIRE_ROWS = 7
 
 
 def _clear_layout(layout) -> None:
-    """清空一个布局里的控件（重建到期列表、重建账号行时用）。"""
+    """清空一个布局里的控件（重建到期列表、重建账号行时用）。
+
+    ★ 必须先 hide() 再 setParent(None)：
+      setParent(None) 会把控件变成**顶层窗口**，而 deleteLater() 只是排队，
+      要等事件循环回到主循环才真正销毁。中间这段时间它已经是一个带标题栏的
+      独立窗口了 —— 一旦此刻有重绘/样式重算，屏幕上就会闪出一批小窗口
+      （实测一次刷新闪 7 个，正好是到期明细的行数）。
+      hide() 先把显示状态切断，再解除父子，窗口就不会成像。
+    """
     while layout.count():
         item = layout.takeAt(0)
         widget = item.widget()
         if widget is not None:
+            widget.hide()
             widget.setParent(None)
             widget.deleteLater()
 
@@ -673,14 +682,19 @@ class AccountDetail(QFrame):
             f"最快 {min(EXPIRE_ROWS, len(batches))} 批 / 共 {len(batches)} 批"
         )
         for expire_at, amount in batches[:EXPIRE_ROWS]:
-            row = QWidget()
+            # ★ 行与标签都必须带父对象创建：
+            #   无父的 QWidget/QLabel 在 Qt 眼里就是**顶层窗口**。一旦它在被
+            #   addWidget 收编之前碰上重绘/样式重算，屏幕上就会闪出一批带
+            #   标题栏的小窗口（实测一次刷新闪 7 个 —— 正好是这里的行数上限）。
+            host = self.exp_list.parentWidget()
+            row = QWidget(host)
             h = QHBoxLayout(row)
             h.setContentsMargins(0, 0, 0, 0)
             h.setSpacing(10)
-            when = QLabel(credits.clock_text(expire_at, absolute=True))
+            when = QLabel(credits.clock_text(expire_at, absolute=True), row)
             when.setObjectName("AcctExpRow")
             h.addWidget(when, 1)
-            value = QLabel(f"{amount:,.2f} 积分")
+            value = QLabel(f"{amount:,.2f} 积分", row)
             value.setObjectName("AcctExpAmount")
             h.addWidget(value, 0, Qt.AlignmentFlag.AlignRight)
             self.exp_list.addWidget(row)

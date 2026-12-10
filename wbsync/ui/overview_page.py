@@ -475,6 +475,9 @@ class OverviewPage(HeadedPage):
             item = self._recent_box.takeAt(0)
             widget = item.widget()
             if widget is not None:
+                # 先 hide 再解除父子：setParent(None) 会把控件变成顶层窗口，
+                # deleteLater 又要等回到事件循环才销毁，中间这段会真的成像。
+                widget.hide()
                 widget.setParent(None)
                 widget.deleteLater()
         rows = recent_backups or []

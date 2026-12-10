@@ -1,7 +1,8 @@
 """「检查更新」对话框。
 
 只做一件事：查一次最新 Release，把当前版本、最新版本、发布说明和
-GitHub 下载地址摆出来。程序内不下载、不安装，所有下载入口都指向
+GitHub 下载地址摆出来。已是最新版本时收起发布说明与两个直接下载按钮，
+只留一个「去 GitHub」入口。程序内不下载、不安装，所有下载入口都指向
 GitHub —— Release 页面、免安装版 exe、Setup 安装包三个链接。
 
 启动时另有一次静默检查（见 main_window），这里则是用户主动点开，
@@ -217,6 +218,7 @@ class UpdateDialog(QDialog):
         self.lbl_detail.setText(f"正在访问 {updater.LATEST_API}")
         self.notes.setVisible(False)
         self.btn_page.setVisible(False)
+        self.btn_page.setText("去 GitHub 下载")
         self.btn_portable.setVisible(False)
         self.btn_setup.setVisible(False)
         self.btn_retry.setVisible(False)
@@ -231,11 +233,6 @@ class UpdateDialog(QDialog):
             self._on_check_failed("检查结果格式不对。")
             return
         self._info = info
-        # 发布说明是 Markdown（标题 + 列表）。交给 _NotesView 自己按行渲染，
-        # 不嵌浏览控件：标题、条目跟着对话框的字号和颜色走。
-        notes_text = info.notes[:_NOTES_LIMIT].strip() or "这个版本没有写发布说明。"
-        self.notes.set_text(notes_text)
-        self.notes.setVisible(True)
 
         notes: list[str] = []
         # API 撞限额时降级读的是 Atom feed，版本与直链仍可用，只说明来源。
@@ -243,22 +240,35 @@ class UpdateDialog(QDialog):
             notes.append("版本信息来自备用来源（GitHub 接口暂时不可用）。")
 
         local = updater.parse_version(__version__) or (0, 0, 0)
+        # 已是最新时不再铺发布说明和直接下载按钮，只留 GitHub 一个出口；
+        # 有新版本（或标签无法比较）才展示完整说明与两个附件入口。
+        is_latest = info.version is not None and not updater.is_newer(info.version, local)
+
         self.btn_page.setVisible(True)
-        self.btn_portable.setVisible(bool(info.portable_url))
-        self.btn_setup.setVisible(bool(info.installer_url))
+        self.btn_portable.setVisible(not is_latest and bool(info.portable_url))
+        self.btn_setup.setVisible(not is_latest and bool(info.installer_url))
+        self.notes.setVisible(not is_latest)
+        if not is_latest:
+            # 发布说明是 Markdown（标题 + 列表）。交给 _NotesView 自己按行渲染，
+            # 不嵌浏览控件：标题、条目跟着对话框的字号和颜色走。
+            notes_text = info.notes[:_NOTES_LIMIT].strip() or "这个版本没有写发布说明。"
+            self.notes.set_text(notes_text)
 
         if updater.is_newer(info.version, local):
             label = info.version and ".".join(str(x) for x in info.version)
+            self.btn_page.setText("去 GitHub 下载")
             self.lbl_state.setText(f"发现新版本 v{label or info.tag}")
             self.lbl_detail.setText(
                 " ".join(notes + ["到 GitHub 下载：Release 页面可选版本，两个附件直接取文件。"])
             )
         elif info.version is None:
+            self.btn_page.setText("去 GitHub 下载")
             self.lbl_state.setText(f"最新版本：{info.tag}")
             self.lbl_detail.setText(
                 " ".join(notes + ["这个标签不是数字版本号，无法自动比较，可以到 Release 页面确认。"])
             )
         else:
+            self.btn_page.setText("去 GitHub")
             self.lbl_state.setText(f"已是最新版本 v{__version__}")
             # 程序内没有挑旧版本的入口，别在文案里许诺一个到不了的地方
             self.lbl_detail.setText(" ".join(notes) or "无需更新，当前就是最新版本。")

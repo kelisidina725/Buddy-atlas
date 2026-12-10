@@ -667,9 +667,13 @@ def _run_selftest() -> int:
             if not win.isHidden() or win._tray is None or not win._tray.isVisible():
                 raise RuntimeError("最小化到托盘没有生效")
             win._restore_from_tray()
-            if win.isHidden() or win._tray.isVisible():
+            if win.isHidden():
                 raise RuntimeError("从托盘还原没有生效")
-            lines.append("ui: 最小化到托盘 / 托盘还原 就绪")
+            # 托盘图标是常驻入口（启动就挂、还原后仍在），不再「还原即收图标」：
+            # 收掉等于用户刚点完它，图标就消失了。
+            if win._tray is None or not win._tray.isVisible():
+                raise RuntimeError("托盘图标没有保持常驻")
+            lines.append("ui: 最小化到托盘 / 托盘还原 / 图标常驻 就绪")
         # 上面真 show 过一次：把「已见过几何」复位，免得自检把算出来的尺寸
         # 当成用户偏好写进 winsize（showEvent 里就是靠这个标志决定存不存的）
         win._geometry_seen = False

@@ -798,7 +798,7 @@ class MainWindow(QMainWindow):
         # 关闭窗口先问「退出还是收进托盘」：`_quit_allowed` 只在用户确认退出后置位，
         # 否则 closeEvent 一律拦下来 —— 误点标题栏的 × 不该直接掐断正在跑的导入/签到。
         self._quit_allowed = False
-        # 托盘按需创建：平时不占托盘位，只有「最小化到托盘」之后才挂出来
+        # 托盘图标常驻：程序一启动就挂出来，主窗口开着也在
         self._tray: QSystemTrayIcon | None = None
         self._tray_hinted = False
         # 「不再询问」记住的关闭动作（tray / quit / 空=每次询问）。
@@ -1998,7 +1998,7 @@ class MainWindow(QMainWindow):
 
         def work() -> None:
             try:
-                results = checkin.run_all(targets, all_uids=uids, names=names)
+                results = checkin.run_all(targets, all_uids=uids, names=names, refresh_credits=False)
             except Exception as exc:  # noqa: BLE001 - 后台线程异常必须回传界面
                 results = [checkin.Result("", "", "error", f"{type(exc).__name__}: {exc}")]
             self.checkin_finished.emit(results)
@@ -2027,8 +2027,12 @@ class MainWindow(QMainWindow):
         # already 是「此前今日已签、本次没重复提交」，不是今日累计 —— 首行必须
         # 先给今日总数，再把两个来源拆开，否则 4 个新签 + 0 个已签看着像矛盾。
         lines.append(checkin_headline(ok, already, attempted))
+        if ok:
+            # 签到只发放额度，余额数字要等计费接口汇总才会变；本版不再自动
+            # 刷新积分，明确告诉用户去点「刷新积分」，别让余额停在签到前。
+            lines.append("若要查看最新积分余额，请点击「刷新积分」单独刷新。")
         if reward:
-            lines.append(f"本次获得 {reward:,.0f} 积分，可用余额已同步刷新。")
+            lines.append(f"本次获得 {reward:,.0f} 积分（余额需刷新后才会更新）。")
         if skipped:
             # 按原因归并，界面必须回答「为什么这个账号没签」
             by_reason: dict[str, list[str]] = {}
@@ -2042,9 +2046,8 @@ class MainWindow(QMainWindow):
             lines.append("失败：" + "、".join(
                 f"{name}（{error[:40]}）" for name, error in failed[:3]
             ))
-        # 签到只改额度，卡片上的余额来自积分快照，必须重画才看得到新数字。
-        # ★ 顺序同刷新积分：先把页面刷到终态，再弹汇总 —— 否则新余额要等
-        #   用户点掉弹窗才出现，看着像「签完了页面才刷新」。
+        # 重画只为更新行尾签到徽标（读今日日志）；余额快照本版不再随签到刷新，
+        # 要新数字请用户点「刷新积分」，弹窗里已说明。先把页面刷到终态再弹汇总。
         self._refresh(clear_cache=False)
         QMessageBox.information(self, "一键签到", "\n".join(lines))
 
@@ -4328,6 +4331,12 @@ class MainWindow(QMainWindow):
         # 没显示就 close 会把「算出来的尺寸」当用户偏好写进去。
         self._geometry_seen = True
         self._refresh_client_state()
+        # 托盘图标随窗口一起挂出来：它是常驻入口，不是「收进托盘」才出现的临时图标。
+        # 放在 showEvent —— 自检里 new MainWindow() 却不显示，那时不该在系统托盘
+        # 里凭空多一枚图标；真正启动时窗口一定会 show，图标也就不漏。
+        tray = self._ensure_tray()
+        if tray is not None:
+            tray.show()
         # 启动检查只跑一次：等窗口真正显示后再起线程，避开启动阶段
         # 盘点的磁盘峰值；查到新版走内联横幅，失败保持静默。
         if not self._update_checked_once:
@@ -4399,9 +4408,9 @@ class MainWindow(QMainWindow):
             return None
 
         tray = QSystemTrayIcon(icons.app_icon(), self)
-        tray.setToolTip(f"{APP_NAME} 正在后台运行  v{__version__}")
+        tray.setToolTip(f"{APP_NAME}  v{__version__} —— 单击打开主窗口，右键可退出")
         menu = QMenu(self)
-        act_show = menu.addAction("打开主窗口")
+        act_show = menu.addAction("打开软件")
         act_show.triggered.connect(self._restore_from_tray)
         menu.addSeparator()
         act_quit = menu.addAction("退出")
@@ -4439,8 +4448,9 @@ class MainWindow(QMainWindow):
         return True
 
     def _restore_from_tray(self) -> None:
-        if self._tray is not None:
-            self._tray.hide()
+        # ★ 不再顺手把托盘图标藏起来：它现在是常驻入口，跟着程序活。
+        #   以前「收进托盘才出现图标」的语义下这里必须 hide，否则还原后
+        #   会多出一枚图标；现在反过来 —— 还原时收图标等于用户刚点完它就消失。
         # show() 沿用隐藏前的窗口状态（最大化 / 普通），不必先 showNormal 抹掉它
         self.show()
         self.raise_()

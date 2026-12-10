@@ -544,10 +544,14 @@ class SessionList(QScrollArea):
     ) -> None:
         """重建列表。`account_names`（uid → 显示名）只在「全部账号」范围下传。"""
         self._account_names = dict(account_names or {})
+        # 先 hide 再解除父子：setParent(None) 会让控件变成顶层窗口，
+        # 而 deleteLater 要等回到事件循环才销毁，中间这段窗口会真的成像。
         for row in self._cards:
+            row.hide()
             row.setParent(None)
             row.deleteLater()
         for head in self._headers.values():
+            head.hide()
             head.setParent(None)
             head.deleteLater()
         self._cards = []
