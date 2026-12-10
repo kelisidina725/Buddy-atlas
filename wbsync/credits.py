@@ -85,6 +85,19 @@ class Credit:
         return rows if limit is None else rows[:limit]
 
 
+def change_delta(before: float | None, after: float | None) -> float | None:
+    """刷新前后的积分差；缺旧值或差值在两位小数下为 0 时返回 None（不展示变化）。"""
+    if before is None or after is None:
+        return None
+    delta = float(after) - float(before)
+    return delta if abs(delta) >= 0.005 else None
+
+
+def signed_change(delta: float) -> str:
+    """带符号的变化文案，例如 +0.14 / -2.00。"""
+    return f"{delta:+,.2f}"
+
+
 def _clock(timestamp_ms: int, *, absolute: bool = False) -> str:
     """毫秒时间戳 → 界面文案；absolute=True 给「YYYY-MM-DD HH:mm」（到期行用）。"""
     if not timestamp_ms:

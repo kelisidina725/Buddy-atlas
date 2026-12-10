@@ -56,6 +56,8 @@ from .format import human_ago
 from .page_base import HeadedPage
 from .theme import (
     CONTENT_PADDING,
+    DANGER,
+    PRIMARY_TEXT,
     TEXT_MUTED,
     TEXT_SECONDARY,
     TEXT_TERTIARY,
@@ -109,6 +111,15 @@ def _esc(text: str) -> str:
         .replace("<", "&lt;")
         .replace(">", "&gt;")
     )
+
+
+def _delta_html(delta: float | None, *, small: bool = False) -> str:
+    """刷新变化的富文本片段：涨红跌绿（沿用中文习惯），无变化返回空串。"""
+    if delta is None:
+        return ""
+    color = DANGER if delta > 0 else PRIMARY_TEXT
+    size = " font-size:13px;" if small else ""
+    return f"<span style='color:{color};{size}'> {credits.signed_change(delta)}</span>"
 
 
 class AccountRow(QFrame):
@@ -272,6 +283,7 @@ class AccountRow(QFrame):
         unscanned: bool,
         session_count: int | None = None,
         checkin_state: checkin_mod.DayStatus | None = None,
+        change: float | None = None,
     ) -> None:
         self.uid = info.uid
         label = info.name or info.uid
@@ -283,7 +295,9 @@ class AccountRow(QFrame):
         )
         self.avatar.setText(label[:1] or "?")
         self.name.setText(label)
-        self.uid_label.setText(f"积分 {credit.value_text if credit else '—'}")
+        # 积分后面跟本次刷新的变化：涨红跌绿，只在真的取到新旧两次值时出现
+        value = credit.value_text if credit else "—"
+        self.uid_label.setText(f"积分 {value}{_delta_html(change, small=True)}")
 
         self.btn_switch.setToolTip(
             "客户端此刻已登录这个账号" if login else
@@ -605,6 +619,7 @@ class AccountDetail(QFrame):
         login: bool = False,
         session_count: int | None = None,
         unscanned: bool = False,
+        change: float | None = None,
     ) -> None:
         if info is None:
             self.uid = ""
@@ -648,7 +663,8 @@ class AccountDetail(QFrame):
         # 摘要行已隐藏，把「编号 / 会话数 / 最近使用」挂到姓名上，信息不丢
         self.name.setToolTip(f"编号 {info.uid}\n" + " · ".join(bits[1:]))
 
-        self.total.setText(credit.value_text if credit else "—")
+        value = credit.value_text if credit else "—"
+        self.total.setText(f"{value}{_delta_html(change, small=True)}")
         self._render_expiry(credit)
 
         # 设计稿：当前账号不占整行禁用大按钮，直接不显示（容器仍占住同样的高度，
@@ -734,6 +750,8 @@ class AccountsPage(HeadedPage):
         self._counts: dict[str, int] = {}
         # 整页只读一次的积分快照，行与详情共用
         self._credits: dict[str, credits.Credit] = {}
+        # uid -> 本次刷新的积分差（None / 缺项表示不展示）；重绘时沿用
+        self._credit_changes: dict[str, float] = {}
         # uid -> 今日签到状态（只读本机日志；缺项即「未查询」）
         self._checkin_states: dict[str, checkin_mod.DayStatus] = {}
         self._login_uid = ""
@@ -971,6 +989,7 @@ class AccountsPage(HeadedPage):
                 unscanned=info.uid in self._unscanned,
                 session_count=self._counts.get(info.uid),
                 checkin_state=self._checkin_states.get(info.uid),
+                change=self._credit_changes.get(info.uid),
             )
             row.view_clicked.connect(self._select_view)
             row.switch_requested.connect(self.switch_requested.emit)
@@ -1001,6 +1020,7 @@ class AccountsPage(HeadedPage):
             login=current is not None and current.uid == self._login_uid,
             session_count=self._counts.get(current.uid) if current is not None else None,
             unscanned=current is not None and current.uid in self._unscanned,
+            change=self._credit_changes.get(current.uid) if current is not None else None,
         )
 
     def _update_viewing(self) -> None:
@@ -1040,6 +1060,7 @@ class AccountsPage(HeadedPage):
                     unscanned=uid in self._unscanned,
                     session_count=num,
                     checkin_state=self._checkin_states.get(uid),
+                    change=self._credit_changes.get(uid),
                 )
                 break
         if uid == self._view_uid:
@@ -1048,6 +1069,13 @@ class AccountsPage(HeadedPage):
     def clear_session_counts(self) -> None:
         """盘点结果换了，旧的只读计数一律作废。"""
         self._counts.clear()
+
+    def set_credit_changes(self, changes: dict[str, float]) -> None:
+        """记住本次刷新的积分差并重绘 —— 重绘后 _render 会带上它。"""
+        self._credit_changes = {
+            uid: float(delta) for uid, delta in changes.items()
+        }
+        self._render()
 
     def session_count(self, uid: str) -> int | None:
         return self._counts.get(uid)

@@ -2060,7 +2060,14 @@ class MainWindow(QMainWindow):
         import threading
 
         from .. import accounts as accounts_mod
+        from .. import credits
         from .. import credits_refresh
+
+        # 刷新前的观察值留作对照；首次刷新或失败时没有旧值，就不展示变化
+        self._credit_before = {
+            u: c.remaining for u, c in credits.read_credits().items()
+        }
+        self.accounts_page.set_credit_changes({})
 
         # clicked/triggered 会塞 checked 之类的非字符串参数进来，一律当「全部」
         if not isinstance(uid, str):
@@ -2122,6 +2129,8 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "刷新积分", f"后台任务没能启动：{exc}")
 
     def _on_refresh_credits_done(self, results: list) -> None:
+        from .. import credits
+
         self._end_net_task()
         page = self.accounts_page
         page.btn_refresh_credits.setEnabled(True)
@@ -2133,12 +2142,33 @@ class MainWindow(QMainWindow):
             pass
         ok = [r for r in results if r.status == "success"]
         bad = [r for r in results if r.status != "success"]
+        # 只有能同时拿到刷新前后两次观察的账号才展示变化；失败 / 首次刷新不猜。
+        before = getattr(self, "_credit_before", {})
+        changes: dict[str, float] = {}
+        change_lines: list[str] = []
+        for r in ok:
+            if not r.uid or r.remaining is None or r.uid not in before:
+                continue
+            delta = credits.change_delta(before[r.uid], r.remaining)
+            if delta is None:
+                continue
+            changes[r.uid] = delta
+            name = r.nickname or self._labels.name_of(r.uid) or r.uid[:8]
+            change_lines.append(
+                f"· {name}：{before[r.uid]:,.2f} → {r.remaining:,.2f}"
+                f"（{credits.signed_change(delta)}）"
+            )
+        page.set_credit_changes(changes)
         # ★ 先把页面刷到终态，再弹汇总：顺序反过来的话，用户守着「刷新中…」
         #   等来的却是一个弹窗，新数字要等他点掉弹窗才出现 —— 看起来像
         #   「刷新完了页面才刷新」。
         self._refresh(clear_cache=False)
         if not bad:
             text = "刷新成功"
+            if change_lines:
+                text += "\n" + "\n".join(change_lines[:6])
+                if len(change_lines) > 6:
+                    text += f"\n…另有 {len(change_lines) - 6} 个账号有变化"
         else:
             # 一句话结论 + 每个失败账号一行原因：不再分「未刷新」「失败」两段
             lines = [
@@ -2150,6 +2180,11 @@ class MainWindow(QMainWindow):
                 )
             if len(bad) > 6:
                 lines.append(f"…另有 {len(bad) - 6} 个")
+            if change_lines:
+                lines.append("积分变化：")
+                lines.extend(change_lines[:6])
+                if len(change_lines) > 6:
+                    lines.append(f"…另有 {len(change_lines) - 6} 个账号有变化")
             text = "\n".join(lines)
         QMessageBox.information(self, "刷新积分", text)
 
