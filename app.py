@@ -181,6 +181,10 @@ def _run_selftest() -> int:
         lines.append(_authfile.selftest_line())
         lines.append(_vault.selftest_line())
         lines.append(_copysession.selftest_line())
+        # 云端映射库修复：只读自检，报出旧版并发写库留下的损坏并在界面给出入口
+        from wbsync import edgerepair as _edgerepair
+
+        lines.append(_edgerepair.selftest_line())
         lines.append(_deletionsync.selftest_line())
         lines.append(_memorymerge.selftest_line())
         lines.append(_switch.selftest_line())
@@ -739,8 +743,16 @@ def _run_selftest() -> int:
     path = _write_log("wbsync-selftest.log", "\n".join(lines))
     if not ok:
         _write_log("wbsync-crash.log", "\n".join(lines))
-    print("\n".join(lines))
-    print(f"\n已写入 {path}")
+    # windowed exe 的 stdout 可能不存在，或按 GBK 解码中文；此时 print 会抛
+    # UnicodeEncodeError（实测省略号 '…' 触发）。结果已落盘，回显只是便利，
+    # 不能因回显失败让自检以非 0 退出、更不能误写 crash 日志。
+    out = sys.stdout
+    if out is not None:
+        try:
+            print("\n".join(lines))
+            print(f"\n已写入 {path}")
+        except (OSError, ValueError, UnicodeError, AttributeError):
+            pass
     return 0 if ok else 1
 
 

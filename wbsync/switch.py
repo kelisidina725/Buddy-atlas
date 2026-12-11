@@ -60,7 +60,9 @@ from . import (
     copysession,
     deletionsync,
     memorymerge,
+    uistate,
     vault,
+    winproc,
 )
 
 
@@ -490,10 +492,18 @@ def execute_switch(
         # ---- 9. 无论成败都尝试拉起客户端：用户不能因为我们出错而失去客户端
         if plan.restart:
             say("重新启动 WorkBuddy…")
-            report.restarted = closeflow.restart(outcome.exe_path)
+            # 切换前若客户端已被关掉（例如先在工具里修库、或上次没拉起来），
+            # outcome.exe_path 会取不到进程映像而为空。兜回记忆里的启动器路径，
+            # 与 align.py 同一套口径，别让用户切完身份却停在「客户端没了」的状态。
+            exe = outcome.exe_path or winproc.resolve_client_exe(
+                remembered=lambda: uistate.load_client_exe(base)
+            )
+            report.restarted = closeflow.restart(exe)
+            if report.restarted and exe:
+                uistate.save_client_exe(exe, base)
             if not report.restarted:
                 report.warnings.append(
-                    f"自动启动失败，请手动打开：{outcome.exe_path or '（未能定位 WorkBuddy.exe）'}"
+                    f"自动启动失败，请手动打开：{exe or '（未能定位 WorkBuddy.exe）'}"
                 )
 
     report.ok = report.auth_written

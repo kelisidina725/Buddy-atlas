@@ -924,6 +924,15 @@ def execute_copy(
     edge_path = plan.edge_db_path or paths.edge_sync_db_path(base)
     now = int(time.time() * 1000)
 
+    # ---- 写前完整性基线：写后校验失败时靠它区分「存量损坏」与「本次写坏」
+    # 老版本工具曾在客户端运行时写库，留下过损坏的库；严格校验上线后，这类
+    # 存量损坏会被误报成「本次复制失败」并阻断切换。先在写入前留一份基线，
+    # 写后才坏才算本次的责任；写前就坏的降级为警告，如实提示但不阻断登录切换。
+    # 客户端此刻已关闭（assert_safe_to_write 通过），只读连接口径与写后一致。
+    db_ok_before = guard.verify_db_readable(db_path, "sessions")
+    edge_exists = edge_path.is_file()
+    edge_ok_before = edge_exists and guard.verify_db_readable(edge_path, "edge_sync_mapping")
+
     # ---- 备份：整批一次（复制只新增文件；追加会改正文，另单独留一份）
     db_files = [p for p in (db_path, edge_path) if p.is_file()]
     if backup:
@@ -1067,11 +1076,24 @@ def execute_copy(
     except OSError as exc:
         report.warnings.append(f"复制记账写入失败（下次可能重复复制同一批）：{exc.strerror or exc}")
 
-    # ---- 写后校验
+    # ---- 写后校验：与写前基线比对，区分存量损坏和本次写坏
+    # 存量损坏（写前就坏）只警告、不进 failed：它不该阻断登录身份切换，
+    # 也不该把"写入已完成"的事实说成"复制失败"。真正的写坏仍进 failed，
+    # switch 的硬失败判定语义保持不变。
     if not guard.verify_db_readable(db_path, "sessions"):
-        report.failed.append(("workbuddy.db", "写后校验失败：库不可读或 sessions 表丢失"))
-    if edge_path.is_file() and not guard.verify_db_readable(edge_path, "edge_sync_mapping"):
-        report.failed.append(("edge-sync-mapping", "写后校验失败：库不可读或表丢失"))
+        text = "库不可读或 sessions 表丢失"
+        if db_ok_before:
+            report.failed.append(("workbuddy.db", f"写后校验失败：{text}"))
+        else:
+            report.warnings.append(f"存量损坏（写前已如此，本次写入未修复）：{text}")
+    if edge_exists and not guard.verify_db_readable(edge_path, "edge_sync_mapping"):
+        text = "库不可读或表丢失"
+        if edge_ok_before:
+            report.failed.append(("edge-sync-mapping", f"写后校验失败：{text}"))
+        else:
+            report.warnings.append(
+                "存量损坏（写前已如此，本次写入未修复）：云端映射库不可读或表丢失"
+            )
 
     if report.copied:
         # ---- 空间补建：给目标账号里缺对应目录空间的副本补一行
@@ -1097,6 +1119,22 @@ def execute_copy(
 # ---------------------------------------------------------------- 自检
 
 
+def _integrity_detail(conn: sqlite3.Connection) -> tuple[bool, str]:
+    """从 integrity_check 的逐行结果里取 (是否完好, 首条具体问题)。
+
+    integrity_check 出问题时**不抛异常**，而是把问题逐行返回；首行常是
+    `*** in database main ***` 这种抬头，真正的原因在后面，取第一条非抬头的行。
+    """
+    rows = [str(r[0]).strip() for r in conn.execute("PRAGMA integrity_check")]
+    if not rows or rows[0].lower() == "ok":
+        return True, ""
+    detail = next(
+        (r for r in rows if r.lower() != "ok" and not r.startswith("***")),
+        "；".join(rows),
+    )
+    return False, detail
+
+
 def selftest_line(base: str | os.PathLike[str] | None = None) -> str:
     db = paths.workbuddy_db_path(base)
     if not db.is_file():
@@ -1106,7 +1144,21 @@ def selftest_line(base: str | os.PathLike[str] | None = None) -> str:
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         cols = len(list(conn.execute('PRAGMA table_info("sessions")')))
         edge = "有" if "edge_sync_mapping" in tables else "无"
+
+    # 云端映射库是**另一份文件**，旧版自检只看了主库里有没有同名表，从不打开它，
+    # 于是这份库被并发写坏后自检照样报「接口就绪」，直到切换才暴露。
+    # 这里用只读副本检查，绝不直接连原库（客户端可能正在运行、持有写锁）。
+    edge_path = paths.edge_sync_db_path(base)
+    if not edge_path.is_file():
+        edge_health = "未找到"
+    else:
+        try:
+            with dbcopy.readonly_db_copy(edge_path) as econn:
+                ok, detail = _integrity_detail(econn)
+            edge_health = "完好" if ok else f"损坏（{detail[:100]}）"
+        except (OSError, sqlite3.Error) as exc:
+            edge_health = f"校验失败（{type(exc).__name__}: {exc}）"
     return (
         f"copysession: 接口就绪, sessions {cols} 列, 账本 {len(ledger)} 条, "
-        f"本库云端映射表 {edge}, 共 {len(tables)} 张表"
+        f"本库云端映射表 {edge}, 共 {len(tables)} 张表, 云端映射库 {edge_health}"
     )

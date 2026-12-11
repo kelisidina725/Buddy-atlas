@@ -68,6 +68,7 @@ from .. import (
     closeflow,
     config_items,
     config_sync,
+    edgerepair,
     guard,
     importer,
     inventory,
@@ -1247,6 +1248,14 @@ class MainWindow(QMainWindow):
         )
         self.act_spacefix.triggered.connect(self._fix_dangling_spaces)
         self.act_spacefix.setVisible(False)
+        # 云端映射库损坏（旧版并发写库留下的页级错位）时出现的修复入口。
+        # 与空间修复同类：写库动作，只在确实检测到损坏时出现，且必须先关客户端。
+        self.act_edgerepair = menu.addAction("修复云端映射库")
+        self.act_edgerepair.setToolTip(
+            "重建被写坏的 edge-sync-mapping 库：按主键去重、校验完整性后替换；写前整库备份"
+        )
+        self.act_edgerepair.triggered.connect(self._fix_edge_db)
+        self.act_edgerepair.setVisible(False)
         menu.addSeparator()
         # 「未注册云端」是诊断过滤，不是档位：勾上后在当前档位里只看
         # 「活着、有正文、却没有云端映射」的那些 —— 它们换台机器就看不到了
@@ -2733,6 +2742,86 @@ class MainWindow(QMainWindow):
                 text = "修复悬挂的空间引用"
             act_fix.setText(text)
             act_fix.setVisible(bool(dangling or n_new))
+        # 「修复云端映射库」：只在检测到损坏时出现。完整性校验要开一份库副本，
+        # 按文件签名缓存，库没变就不重算。
+        act_edge = getattr(self, "act_edgerepair", None)
+        if act_edge is not None:
+            bad = self._edge_needs_repair()
+            act_edge.setVisible(bad)
+
+    def _edge_needs_repair(self) -> bool:
+        """云端映射库是否损坏（只读，按文件签名缓存）。"""
+        p = paths.edge_sync_db_path()
+        try:
+            st = p.stat()
+            sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return False
+        cache = getattr(self, "_edge_repair_cache", None)
+        if cache is not None and cache[0] == sig:
+            return cache[1]
+        try:
+            r = edgerepair.scan()
+            bad = not r.healthy and bool(r.detail)
+        except Exception:  # noqa: BLE001 - 扫描失败不显示入口，不打断界面
+            bad = False
+        self._edge_repair_cache = (sig, bad)
+        return bad
+
+    def _fix_edge_db(self) -> None:
+        """修复云端映射库：只读扫描 → 确认 → 关客户端 → 副本重建 → 备份 → 替换。"""
+        r = edgerepair.scan()
+        if r.healthy:
+            QMessageBox.information(self, "修复云端映射库", "云端映射库是健康的，无需修复。")
+            return
+        if r.error and not r.detail:
+            QMessageBox.warning(self, "修复云端映射库", f"扫描失败：{r.error}")
+            return
+        body = [
+            "检测到云端映射库（edge-sync-mapping）已损坏：",
+            f"　{r.detail}",
+            "",
+            "这是旧版本在 WorkBuddy 仍运行时写库留下的页级错位。",
+            "修复会在临时副本上按主键去重重建，校验完整性通过后备份原库再替换。",
+            f"检测到 {r.scanned} 行，其中重复行会被去掉（内容完全相同，不丢数据）。",
+            "",
+            "必须先完全退出 WorkBuddy（客户端运行中会拒绝写库）。",
+        ]
+        box = QMessageBox(self)
+        box.setWindowTitle("修复云端映射库")
+        box.setText("要现在修复吗？")
+        box.setInformativeText("\n".join(body))
+        ok = box.addButton("修复", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(ok)
+        box.exec()
+        if box.clickedButton() is not ok:
+            return
+        procs = guard.running_client_processes()
+        if procs:
+            QMessageBox.information(
+                self,
+                "请先退出 WorkBuddy",
+                "这次修复要写库，需要先完全退出 WorkBuddy。\n"
+                f"（当前还在运行：{'、'.join(procs)}）\n\n退出后再点一次即可。",
+            )
+            return
+        done = edgerepair.repair()
+        self._edge_repair_cache = None
+        if not done.ok:
+            QMessageBox.warning(
+                self, "修复失败", f"{done.error}\n\n原库已按原样保留。"
+            )
+            return
+        tail = ""
+        if done.backup is not None and done.backup.files:
+            tail = f"\n备份：{done.backup.root}"
+        QMessageBox.information(
+            self,
+            "修复完成",
+            f"已重建云端映射库，去掉 {done.scanned - done.deduped} 行重复数据。"
+            f"{tail}\n\n重启 WorkBuddy 后生效。",
+        )
 
     def _update_summary(self, rows: list[inventory.SessionRecord]) -> None:
         inv = self._inv
