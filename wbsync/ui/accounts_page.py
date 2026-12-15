@@ -302,7 +302,7 @@ class AccountRow(QFrame):
         self.btn_switch.setToolTip(
             "客户端此刻已登录这个账号" if login else
             f"把客户端登录身份切到「{label}」：备份认证文件 → 关闭客户端 → "
-            "改写登录凭据 → 重新启动"
+            "改写登录凭据 → 按需启动（是否自动重启可在切换时选择）"
         )
 
         # hover 只留「编号 / 会话数 / 最近使用」：积分到期明细已在右侧详情里
@@ -356,8 +356,9 @@ class RemoveAccountDialog(QDialog):
     放在首屏正文里，按钮也只是描边红，不用实心红。
     """
 
-    def __init__(self, name: str, uid: str, parent=None) -> None:
+    def __init__(self, name: str, uid: str, parent=None, is_login: bool = False) -> None:
         super().__init__(parent)
+        self._is_login = bool(is_login)
         self.setWindowTitle("移出账号")
         self.setModal(True)
         self.setFixedWidth(440)
@@ -384,8 +385,10 @@ class RemoveAccountDialog(QDialog):
         layout.addWidget(note)
 
         tips = QLabel(
-            "• 之后可在账号页页脚「已移出 N 个 · 恢复」里一键请回\n"
+            "• 移出后进入回收站，保留 30 天，期间在页脚「回收站 N 个 · 恢复」一键请回\n"
+            "• 30 天后只是清出回收站名单，凭据、会话、数据依然保留在本机\n"
             "• 移出期间不参与签到，也不进刷新积分名单"
+            + ("\n• 这是当前登录账号：移出只藏起入口，客户端仍登录着它，不影响同步" if self._is_login else "")
         )
         tips.setWordWrap(True)
         tips.setStyleSheet(f"font-size:12px;color:{TEXT_MUTED};")
@@ -596,7 +599,7 @@ class AccountDetail(QFrame):
         self.btn_remove.setObjectName("AcctRemoveLink")
         self.btn_remove.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_remove.setFixedHeight(36)
-        self.btn_remove.setToolTip("当前登录账号不能移出：移出后列表里就没有「谁登录着」了")
+        self.btn_remove.setToolTip("只从本工具账号页移出，不动数据；进入回收站后可随时恢复")
         self.btn_remove.clicked.connect(self._ask_confirm)
         action_row.addWidget(self.btn_remove, 0)
         av.addLayout(action_row)
@@ -606,7 +609,9 @@ class AccountDetail(QFrame):
     def _ask_confirm(self) -> None:
         if not self.uid:
             return
-        dlg = RemoveAccountDialog(self.name.text(), self.uid, self.window())
+        dlg = RemoveAccountDialog(
+            self.name.text(), self.uid, self.window(), is_login=self._login
+        )
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self.remove_requested.emit(self.uid)
 
@@ -672,8 +677,9 @@ class AccountDetail(QFrame):
         self.btn_switch.ensurePolished()
         self._switch_slot.setFixedHeight(self.btn_switch.sizeHint().height())
         self.btn_switch.setVisible(not login)
-        # 当前登录账号不能移出：移出后列表里就没有「谁登录着」了
-        self.btn_remove.setEnabled(not login)
+        # 当前登录账号也可移出：回收站可逆、不删数据，移出后由详情兜底退到
+        # 列表第一行，不会出现空白详情（见 _render_detail）
+        self.btn_remove.setEnabled(True)
 
     def _render_expiry(self, credit: "credits.Credit | None") -> None:
         _clear_layout(self.exp_list)
@@ -931,7 +937,8 @@ class AccountsPage(HeadedPage):
         self.btn_restore.setFlat(True)
         self.btn_restore.setVisible(False)
         self.btn_restore.setToolTip(
-            "只把账号从账号页移出：凭据、会话、客户端数据都没有动，随时可以恢复"
+            "回收站里的账号只从本页移出，凭据、会话、客户端数据都没有动，"
+            "可随时恢复；30 天后自动清出回收站（数据仍保留）"
         )
         self.btn_restore.clicked.connect(self.restore_accounts_requested.emit)
         foot.addWidget(self.btn_restore, 0)
@@ -1098,7 +1105,7 @@ class AccountsPage(HeadedPage):
         self.btn_add.setEnabled(True)
         self.btn_restore.setVisible(bool(self._hidden_count))
         self.btn_restore.setText(
-            f"已移出 {self._hidden_count} 个 · 恢复" if self._hidden_count else ""
+            f"回收站 {self._hidden_count} 个 · 恢复" if self._hidden_count else ""
         )
 
     def set_network_busy(self, on: bool) -> None:

@@ -604,7 +604,7 @@ class MergeDialog(QDialog):
             lbl.setVisible(False)
             return lbl
         labels = accounts.AccountLabels.load(self._base)
-        target_uid = accounts.detect_primary_uid(base=self._base)
+        target_uid = accounts.current_login_uid(base=self._base)
         if not target_uid:
             lbl.setVisible(False)
             return lbl
@@ -804,7 +804,7 @@ class MergeDialog(QDialog):
         restart_option.apply(
             self.chk_restart,
             accounts.AccountLabels.load(self._base),
-            accounts.detect_primary_uid(base=self._base),
+            accounts.current_login_uid(base=self._base),
         )
         v.addWidget(self.chk_restart)
 

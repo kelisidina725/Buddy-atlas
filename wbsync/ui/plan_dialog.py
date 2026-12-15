@@ -62,7 +62,7 @@ class PlanDialog(QDialog):
         # 导入会把这些会话的归属统一改写成**本机登录账号**，而重启后客户端也只会
         # 回到这个账号 —— 两件事是同一个前提，所以只解析一次，两处共用。
         self._labels = accounts.AccountLabels.load()
-        self._target_uid = accounts.detect_primary_uid(snapshot=self._labels.snapshot)
+        self._target_uid = accounts.current_login_uid()
         uid, labels = self._target_uid, self._labels
         if uid:
             target = labels.display(uid)

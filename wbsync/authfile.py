@@ -54,11 +54,14 @@ from typing import Any
 
 AUTH_FILENAME = "workbuddy-desktop.info"
 
-# 相对于「home / AppData 根」的候选目录（按优先级）
+# 相对于「home / AppData 根」的旧候选目录（按优先级），5.12.3 及以下的落点
 _REL_CANDIDATES = (
     ("AppData", "Local", "CodeBuddyExtension", "Data", "Public", "auth"),
     ("AppData", "Roaming", "CodeBuddyExtension", "Data", "Public", "auth"),
 )
+
+# 客户端从该版本起把认证根目录迁到 `<配置根>/auth`（对齐参考项目 AUTH_RELOCATED_SINCE）
+AUTH_RELOCATED_SINCE = (5, 13, 0)
 
 _ENVELOPE_KEY = "$wbEncrypted"
 _ENVELOPE_BODY = "envelope"
@@ -95,17 +98,32 @@ def has_secret(value: Any) -> bool:
     return is_envelope(value) and bool(value.get(_ENVELOPE_BODY))
 
 
-def candidates(root: str | os.PathLike[str] | None = None) -> list[Path]:
-    """认证文件的全部候选路径，按优先级排序。
+def _config_root(root: str | os.PathLike[str] | None = None) -> Path:
+    """客户端配置根：`WORKBUDDY_CONFIG_DIR`（非空优先），否则 `<home>/.workbuddy`。
 
     `root` 用于单测注入假 home（此时**不读**环境变量，否则单测会打到真实目录）。
     """
+    if root is None:
+        env = os.environ.get("WORKBUDDY_CONFIG_DIR", "").strip()
+        if env:
+            return Path(env)
+    home = Path(root) if root is not None else Path(os.path.expanduser("~"))
+    return home / ".workbuddy"
+
+
+def relocated_auth_path(root: str | os.PathLike[str] | None = None) -> Path:
+    """5.13.0 起的认证文件路径：`<配置根>/auth/<文件名>`。"""
+    return _config_root(root) / "auth" / AUTH_FILENAME
+
+
+def _legacy_candidates(root: str | os.PathLike[str] | None = None) -> list[Path]:
+    """旧路径（≤5.12.3）的全部候选，顺序与改造前逐项一致。"""
     if root is not None:
         base = Path(root)
         return [base.joinpath(*rel) / AUTH_FILENAME for rel in _REL_CANDIDATES]
 
-    home = Path(os.path.expanduser("~"))
     out: list[Path] = []
+    home = Path(os.path.expanduser("~"))
     local = os.environ.get("LOCALAPPDATA")
     roaming = os.environ.get("APPDATA")
     if local:
@@ -116,6 +134,80 @@ def candidates(root: str | os.PathLike[str] | None = None) -> list[Path]:
         p = home.joinpath(*rel) / AUTH_FILENAME
         if p not in out:
             out.append(p)
+    return out
+
+
+def _version_at_least(version: str, want: tuple[int, int, int] = AUTH_RELOCATED_SINCE) -> bool:
+    """版本号是否 ≥ want（只比前三段；解析失败按「不满足」处理）。"""
+    parts = str(version or "").strip().split(".")
+    try:
+        got = tuple(int(parts[i]) for i in range(3))
+    except (IndexError, ValueError):
+        return False
+    return got >= want
+
+
+def _client_supports_relocated(root: str | os.PathLike[str] | None = None) -> bool | None:
+    """已安装客户端是否 ≥ 5.13.0；不可知返回 None。
+
+    版本来源按可靠性依次尝试 `last-launch.json` / `startup-seed-version.json`
+    （对齐参考项目；两者都由客户端每次启动写入）。
+    """
+    cfg = _config_root(root)
+    for name in ("last-launch.json", "startup-seed-version.json"):
+        try:
+            doc = json.loads((cfg / name).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, ValueError):
+            continue
+        if not isinstance(doc, dict):
+            continue
+        version = doc.get("version") or doc.get("appVersion")
+        if version:
+            return _version_at_least(str(version))
+    return None
+
+
+def resolve_auth_path(root: str | os.PathLike[str] | None = None) -> Path:
+    """判定当前应使用的认证文件路径（**唯一判定点**，读/写/备份/校验都走它）。
+
+    判定顺序（文件系统探测优先，版本兜底最后，对齐参考项目
+    `resolve_auth_file_path_for`）：
+
+    1. 新路径 `.info` 在（含客户端登出标记 `.logged-out`）→ 新路径；
+    2. 新路径 `.migrated` 在（旧路径已被客户端废弃，永不再读）→ 新路径；
+    3. 旧主路径 `.info` 在（≤5.12.3 的正常态）→ 旧路径；
+    4. 两边都没有 → 按版本决定，不可知回落旧主路径。
+
+    ★ 新旧并存时认新路径：客户端已迁走，旧文件只是残留，回退会把
+      「已登出 / 上一次切换前」的账号读回来 —— 这正是「重新添加账号后仍
+      显示未登录 / 切换看似成功却不生效」的根因。
+    """
+    relocated = relocated_auth_path(root)
+    legacy = _legacy_candidates(root)
+    legacy_primary = legacy[0] if legacy else relocated
+
+    if relocated.exists() or Path(str(relocated) + ".logged-out").exists():
+        return relocated
+    if Path(str(relocated) + ".migrated").exists():
+        return relocated
+    if legacy_primary.exists():
+        return legacy_primary
+    return relocated if _client_supports_relocated(root) is True else legacy_primary
+
+
+def candidates(root: str | os.PathLike[str] | None = None) -> list[Path]:
+    """认证文件候选路径，第 0 项 = `resolve_auth_path` 的判定结果。
+
+    判定落在新路径时**列表只有它一项**：客户端 5.13.0+ 已把旧目录当作一次性
+    迁移源，再回退旧文件等于把废弃凭据读回来。落在旧路径时保留跨平台回退项，
+    行为与改造前一致。
+    """
+    resolved = resolve_auth_path(root)
+    out = [resolved]
+    if resolved != relocated_auth_path(root):
+        for p in _legacy_candidates(root):
+            if p not in out:
+                out.append(p)
     return out
 
 
@@ -241,6 +333,11 @@ def build_document(record: dict, existing: dict | None = None) -> dict:
     `existing` 是当前磁盘上的文件：它的 `accounts` / `allAccounts` 会被保留，
     再把目标账号按 uid 去重后并入 —— 客户端靠这两个数组渲染自己的账号列表，
     整份覆盖会让用户的其它账号从列表里消失。
+
+    ★ 目标账号置顶 + 唯一 lastLogin：A 验证（完全退出后重开）证明客户端启动
+    不认顶层 `account`，而是从 `accounts` 数组里选登录身份。实测它选了排在首位、
+    且 lastLogin=true 的旧账号。因此目标账号必须置顶，其余账号 lastLogin 收敛为
+    false —— 否则「改了顶层、客户端仍回原账号」（2026-12-15 三次切换均如此）。
     """
     account = record.get("account")
     auth = record.get("auth")
@@ -258,6 +355,7 @@ def build_document(record: dict, existing: dict | None = None) -> dict:
                         merged.append(item)
                 break  # 只取其中一个来源，避免两份内容重复叠加
     target_uid = str(record.get("uid") or account.get("uid") or "")
+    # 复制出一份再改 lastLogin，避免就地改动 existing 里的账号对象（调用方还会复用）
     out_list: list[dict] = []
     for item in merged:
         item_uid = item.get("uid") or item.get("id") or ""
@@ -267,11 +365,19 @@ def build_document(record: dict, existing: dict | None = None) -> dict:
             continue
         if item_uid:
             seen.add(item_uid)
-        out_list.append(item)
-    out_list.append(account)
+        copied = dict(item)
+        if "lastLogin" in copied:
+            copied["lastLogin"] = False
+        out_list.append(copied)
+
+    # 目标账号插到首位，并确保它是唯一 lastLogin=true 的账号。
+    # 客户端按数组顺序 / lastLogin 选登录身份时，首位即本次切换目标。
+    target = dict(account)
+    target["lastLogin"] = True
+    out_list.insert(0, target)
 
     return {
-        "account": account,
+        "account": target,
         "auth": auth,
         "accounts": out_list,
         "allAccounts": out_list,

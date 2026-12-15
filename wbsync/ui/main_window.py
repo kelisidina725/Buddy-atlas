@@ -1,10 +1,7 @@
-"""主窗口 —— 三栏控制台：左侧导航、中间列表、右侧详情。
+"""主窗口 —— 左侧导航 + 内容区。
 
-## 为什么是「列表 + 详情」而不是「列表 + 弹窗」
-
-要处理一条会话时，人往往要连着看好几条：看完详情还要点下一条。
-弹窗会盖住列表，来回开关两三次就没人愿意再看详情了 —— 于是只能凭标题猜，
-而标题恰恰是最不可靠的信息（同名会话在实测数据里遍地都是）。
+会话页点一行只点亮选中态，不再展开右侧详情：详情面板及其单条动作已从会话页移除，
+批量删除 / 恢复仍走工具栏「批量管理」。
 
 ## 为什么四个页面挂在左侧导航上
 
@@ -12,11 +9,10 @@
 页签暗示它们共享同一组操作，导航暗示各管各的 —— 后者才符合实际。
 「概览」放在最前面，是因为「这台机器上到底有多少东西」是每次打开都想先确认的事。
 
-## 破坏性动作跟着「选中对象」走
+## 破坏性动作跟着「页面范围」走
 
-物理清除只活在右侧详情面板里：没选中会话，面板就是空的，按钮根本不存在。
-旧版把它放在页头的通用「更多」菜单里，没选中时也能点，点下去才提示
-「请先选中一条」—— 一个点了才知道是空壳的入口，迟早会被当成「清除全部」。
+物理清除现在只走「批量管理」里的显式勾选：没勾选就没有可执行的动作。
+页头通用「更多」菜单不放它，避免一个点了才知道是空壳的入口被当成「清除全部」。
 
 ## 范围型动作跟着「页面」走
 
@@ -63,6 +59,7 @@ from PySide6.QtWidgets import (
 
 from .. import __version__
 from .. import accounts as accounts_mod
+from .. import authfile as authfile_mod
 from .. import bundle as bundle_mod
 from .. import (
     closeflow,
@@ -90,7 +87,6 @@ from .accounts_page import AccountsPage
 from .auth_watch import AuthWatcher
 from .backup_page import BackupPage
 from .config_dialog import ConfigPage
-from .detail_panel import DetailPanel
 from .export_dialog import ExportDialog
 from .header_bar import PageHeader
 from .loading import LoadingOverlay
@@ -214,7 +210,7 @@ _SCOPE_LABELS = {
 #
 # ★「未注册云端」不再占一档（v1.12.1）。它原来的位置在「可见」之前，于是
 #   「可见但没注册云端」的会话被抢走，页签写「本地可见 3」而副标题写「可见 13」，
-#   同一句话两个数字。现在它降级成叠加在档位上的诊断过滤（见「⋯」菜单），
+#   同一句话两个数字。现在它降级成叠加在档位上的诊断过滤（底层保留，见 _filtered），
 #   页签只剩「看得到 / 死了 / 缺件」三种互斥状态，相加恒等于「全部」。
 _CHIP_ORDER = (
     SCOPE_ALL,
@@ -697,13 +693,13 @@ def is_account_visible(uid: str, hidden: set[str], login_uid: str = "") -> bool:
     """账号是否应该出现在账号页/下拉/签到名单里。
 
     「移出账号页」只写名单、不删数据，所以判据只有一条：在名单里就不显示。
-    例外是当前登录账号 —— 它被移出后再从客户端登进来时，列表里没有它会
-    变成「当前登录的是谁」都看不出来，所以登录态永远优先于名单。
+    当前登录账号被移出后同样不显示（回收站可逆、数据不动）；详情区会自动
+    退到列表第一行，不会出现空白。`login_uid` 参数保留以兼容既有调用签名。
     """
     text = str(uid or "")
     if not text:
         return False
-    return text == str(login_uid or "") or text not in hidden
+    return text not in hidden
 
 
 def visible_account_uids(
@@ -803,7 +799,7 @@ class MainWindow(QMainWindow):
         self._tray: QSystemTrayIcon | None = None
         self._tray_hinted = False
         # 「不再询问」记住的关闭动作（tray / quit / 空=每次询问）。
-        # 记住之后 closeEvent 不再弹框，直接按这个值行事；入口在「⋯」菜单里可改回询问。
+        # 记住之后 closeEvent 不再弹框，直接按这个值行事；入口在标题栏「工具」菜单里可改回询问。
         self._close_action = uistate.load_close_action()
         # 导入编排状态：待执行的导入参数、客户端 exe 路径、是否自动重启
         self._pending_import: tuple = ([], True, False)
@@ -1120,11 +1116,10 @@ class MainWindow(QMainWindow):
         self._on_scope(scope)
 
     def _build_sessions_page(self) -> QWidget:
-        """会话页 = 工具栏 + 列表卡片 + 详情面板。
+        """会话页 = 工具栏 + 列表卡片。
 
-        设计稿里没有选中项时详情面板不出现 —— 列表吃满整宽，点一行才让出右栏。
-        弹窗会遮住列表，而「对照着看」正是这里最常见的动作：看完详情还要接着点
-        下一条，所以详情是三栏的第三栏，只是默认收着。
+        点一行只点亮选中态，不再展开右侧详情；列表始终占满内容区。
+        单条动作随详情面板一并撤掉，批量删除 / 恢复仍走工具栏「批量管理」。
         """
         page = QWidget()
         page.setObjectName("Content")
@@ -1185,23 +1180,20 @@ class MainWindow(QMainWindow):
         self.txt_search.textChanged.connect(self._apply_filter)
         acts.addWidget(self.txt_search)
 
-        # 「重新盘点」+ 范围下拉合成一个方形图标按钮：范围不是主按钮，
-        # 主按钮是「再盘一次」，而设计稿里这颗按钮只占 34px。
+        # 「重新盘点」按设计稿显示为文字按钮：点了就盘当前登录账号，
+        # 不再先开 34px 的图标下拉。低频的「清空指纹缓存重盘」移到标题栏菜单。
         self.btn_refresh = QToolButton()
         self.btn_refresh.setObjectName("IconButton")
         self.btn_refresh.setIcon(icons.glyph_icon("refresh", TEXT_SECONDARY, 15))
-        self.btn_refresh.setFixedSize(BUTTON_HEIGHT, BUTTON_HEIGHT)
+        self.btn_refresh.setText("重新盘点")
+        self.btn_refresh.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.btn_refresh.setFixedHeight(BUTTON_HEIGHT)
+        # IconButton 在主题里 padding:0（给纯图标用），文字版补回左右内边距
+        self.btn_refresh.setStyleSheet("QToolButton#IconButton { padding: 0 12px; }")
         self.btn_refresh.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_refresh.setToolTip("重新盘点当前登录账号 · 右键查看更多")
-        self.btn_refresh.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        scan_menu = QMenu(self)
-        # 只盘当前登录账号：全量盘点会把别的账号也算一遍指纹，
-        # 而导出永远只导当前登录账号，那份数据在这里没有用处。
-        scan_menu.addAction("盘点当前登录账号").triggered.connect(self._rescan_current)
-        scan_menu.addSeparator()
-        scan_menu.addAction("清空指纹缓存并重新盘点").triggered.connect(self._rescan_fresh)
-        self.btn_refresh.setMenu(scan_menu)
-        # 旧名字保留：冒烟测试按 btn_scan_menu.menu() 检查三个范围动作
+        self.btn_refresh.setToolTip("重新盘点当前登录账号")
+        self.btn_refresh.clicked.connect(self._rescan_current)
+        # 旧名字保留：原有代码/测试按 btn_scan_menu 找这颗按钮
         self.btn_scan_menu = self.btn_refresh
         acts.addWidget(self.btn_refresh)
 
@@ -1222,26 +1214,16 @@ class MainWindow(QMainWindow):
         self.btn_export_pkg.clicked.connect(self._export_package)
         acts.addWidget(self.btn_export_pkg)
 
-        # 低频入口留一个无边框的「⋯」：旧格式包导入、物理清除都不该挤进工具栏
-        self.btn_more = QToolButton()
-        self.btn_more.setObjectName("IconButtonGhost")
-        self.btn_more.setIcon(icons.glyph_icon("more", TEXT_SECONDARY, 16))
-        self.btn_more.setFixedSize(30, BUTTON_HEIGHT)
-        self.btn_more.setToolTip("低频入口")
-        self.btn_more.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        menu = QMenu(self)
-        self.act_view = menu.addAction("表格视图")
-        self.act_view.setCheckable(True)
-        self.act_view.toggled.connect(self._set_table_view)
-        menu.addSeparator()
-        menu.addAction("导入旧格式包…").triggered.connect(self._import_bundle)
-        # 隐藏必须可逆：否则「清除」就成了一次不可撤销的操作
-        self.act_unhide = menu.addAction("显示已隐藏的会话")
-        self.act_unhide.triggered.connect(self._unhide_all)
-        self.act_unhide.setVisible(False)
+        # 工具栏不再放「⋯」：低频/排障入口收进标题栏的「工具」菜单。
+        # 表格视图、导入旧格式包、显示已隐藏会话、只看未注册云端四个入口撤掉，
+        # 底层实现（视图切换 / 导入 / 隐藏名单 / 诊断过滤）保留，不在这里重建按钮。
+        tools_menu = self.menuBar().addMenu("工具")
+        # 清空指纹缓存后重盘 —— 怀疑缓存不对时使用（原在「重新盘点」的下拉里）
+        tools_menu.addAction("清空指纹缓存并重新盘点").triggered.connect(self._rescan_fresh)
+        tools_menu.addSeparator()
         # 跨机导入会连源机的 space_id 一起搬进来，本机没有那行空间 → 客户端挂不上分组。
-        # 这条是数据修复动作（要写库），所以只在确实有悬空项时出现，且必须先关客户端。
-        self.act_spacefix = menu.addAction("修复悬挂的空间引用")
+        # 这条是数据修复动作（要写库），只在确实有悬空项时出现，且必须先关客户端。
+        self.act_spacefix = tools_menu.addAction("修复悬挂的空间引用")
         self.act_spacefix.setToolTip(
             "把指向本机不存在空间的会话，按目录改挂到本机同名空间；"
             "匹配不到的置空，让客户端按目录自己归组"
@@ -1250,36 +1232,26 @@ class MainWindow(QMainWindow):
         self.act_spacefix.setVisible(False)
         # 云端映射库损坏（旧版并发写库留下的页级错位）时出现的修复入口。
         # 与空间修复同类：写库动作，只在确实检测到损坏时出现，且必须先关客户端。
-        self.act_edgerepair = menu.addAction("修复云端映射库")
+        self.act_edgerepair = tools_menu.addAction("修复云端映射库")
         self.act_edgerepair.setToolTip(
             "重建被写坏的 edge-sync-mapping 库：按主键去重、校验完整性后替换；写前整库备份"
         )
         self.act_edgerepair.triggered.connect(self._fix_edge_db)
         self.act_edgerepair.setVisible(False)
-        menu.addSeparator()
-        # 「未注册云端」是诊断过滤，不是档位：勾上后在当前档位里只看
-        # 「活着、有正文、却没有云端映射」的那些 —— 它们换台机器就看不到了
-        self.act_unmapped = menu.addAction("只看未注册云端")
-        self.act_unmapped.setCheckable(True)
-        self.act_unmapped.setToolTip(_SCOPE_TIPS[SCOPE_UNMAPPED])
-        self.act_unmapped.toggled.connect(self._on_unmapped_only)
-        self.act_unmapped.setVisible(False)
-        menu.addSeparator()
+        tools_menu.addSeparator()
         # 「不再询问」是单向的：勾过之后连对话框都不再出现，回头路必须留在界面上，
         # 否则用户想改回来只能去翻 wbsync-ui.json。没记住过就不显示，免得占位。
-        self.act_close_ask = menu.addAction("关闭窗口时恢复询问")
+        self.act_close_ask = tools_menu.addAction("关闭窗口时恢复询问")
         self.act_close_ask.setToolTip("取消「不再询问」，下次关窗口重新问你退出还是最小化")
         self.act_close_ask.triggered.connect(self._reset_close_action)
         self.act_close_ask.setVisible(bool(self._close_action))
-        self.btn_more.setMenu(menu)
-        acts.addWidget(self.btn_more)
 
-        # 批量删除入口：常态就是一个红描边按钮，点一下进入多选模式；
-        # 多选模式里它变成「退出多选」，避免在工具栏再塞一个切换开关
-        self.btn_batch = QPushButton("批量删除")
+        # 批量管理：删除 / 恢复合成一个入口，点一下进入多选模式；
+        # 多选模式里它变成「退出多选」。删除、恢复都在底部动作条里执行。
+        self.btn_batch = QPushButton("批量管理")
         self.btn_batch.setObjectName("BatchBtn")
         self.btn_batch.setFixedHeight(BUTTON_HEIGHT)
-        self.btn_batch.setToolTip("进入多选模式，勾选会话后一次性删除")
+        self.btn_batch.setToolTip("进入多选模式，勾选后可批量删除或恢复")
         self.btn_batch.clicked.connect(self._toggle_select_mode)
         acts.addWidget(self.btn_batch)
 
@@ -1289,7 +1261,6 @@ class MainWindow(QMainWindow):
 
         self.card_view = CardGrid()
         self.card_view.selection_changed.connect(self._on_card_selected)
-        self.card_view.card_activated.connect(self._open_detail)
         self.card_view.check_count_changed.connect(self._on_batch_count)
         # 折叠状态是本地偏好：注入进去之后由列表自己维护显隐，
         # 上层只在变化时负责落盘
@@ -1410,6 +1381,15 @@ class MainWindow(QMainWindow):
         self.lbl_batch_cloud.setObjectName("PillBad")
         self.lbl_batch_cloud.setVisible(False)
         bb.addWidget(self.lbl_batch_cloud)
+        self.btn_batch_restore = QPushButton("批量恢复")
+        self.btn_batch_restore.setObjectName("SoftPrimary")
+        self.btn_batch_restore.setEnabled(False)
+        self.btn_batch_restore.setToolTip(
+            "把勾选中「已删除且有本地正文」的会话一次性恢复：只关一次客户端、"
+            "只备份一次、只重启一次。云端 / 未删除 / 无正文的项自动跳过。"
+        )
+        self.btn_batch_restore.clicked.connect(self._do_batch_restore)
+        bb.addWidget(self.btn_batch_restore)
         self.btn_batch_del = QPushButton("批量删除")
         self.btn_batch_del.setObjectName("Danger")
         self.btn_batch_del.setEnabled(False)
@@ -1428,14 +1408,6 @@ class MainWindow(QMainWindow):
         # 唯一实例在 _build_ui 里创建，父控件是内容区容器。
 
         h.addWidget(left, 1)
-
-        self.detail = DetailPanel()
-        self.detail.restore_requested.connect(self._restore_one)
-        self.detail.purge_requested.connect(self._purge_one)
-        self.detail.closed.connect(self._on_detail_closed)
-        # 设计稿：没有选中项时不占位。选中行才让出右栏。
-        self.detail.setVisible(False)
-        h.addWidget(self.detail)
         return page
 
     def _on_tools_narrow(self, narrow: bool) -> None:
@@ -1453,18 +1425,19 @@ class MainWindow(QMainWindow):
 
     # ============================================================ 导航与账号
     def _account_login_uid(self) -> str:
-        """客户端此刻登录的账号 —— 认证文件的 `account.uid` 是唯一权威。
+        """客户端此刻登录的账号 —— 实时读认证文件顶层 `account.uid`。
 
-        退路用骨架快照/目录 mtime 的判断，但那条只在刚装完、认证文件还没写时
-        才用得上；切换过账号之后认证文件一定存在，且立刻反映新身份。
+        ★ 为什么不再走 `detect_primary_uid(snapshot=self._labels.snapshot)`：
+        那份 snapshot 是 `AccountLabels.load()` 时读进内存的**缓存**，只在启动 /
+        外部切换 / 切换完成三处重载。客户端在工具的监听之外被手动切号时，缓存
+        停在旧账号（实测：客户端已是元东，工具仍把克里斯蒂娜标成「当前账号」，
+        并把这份陈旧身份喂给 plan_switch 的 same-account 拦截，导致切不过去）。
+
+        认证文件是官方客户端自己维护的登录态，顶层 `account.uid` 即「现在登的是谁」；
+        全应用统一走 `accounts.current_login_uid()`（实时读、不缓存），盘点 / 导出 /
+        切换向导 / 账号页徽标与这里同一口径。读不到时回落仲裁，不让界面空白。
         """
-        try:
-            from .. import authfile
-
-            uid = authfile.current_uid()
-        except Exception:  # noqa: BLE001 - 读不到就当没登录
-            uid = ""
-        return uid or accounts_mod.detect_primary_uid(snapshot=self._labels.snapshot)
+        return accounts_mod.current_login_uid()
 
     def _account_view_uid(self) -> str:
         """抽屉里该高亮谁：正在看的那个账号。"""
@@ -1539,9 +1512,9 @@ class MainWindow(QMainWindow):
     def _rescan_login_account(self, uid: str) -> None:
         """按外部切换后的新账号重盘。
 
-        不走 `_rescan_current`：那一条经过 `detect_primary_uid`，而它要求
-        `user-<uid>-personal/` 存在才认认证文件 —— 刚切过来的账号可能还没有这个
-        目录，于是它退回旧账号，盘完还是别人的数据。
+        直接用监听信号给的 uid，不重新判定：这个 uid 就是认证文件刚写进去的
+        身份，刚切过来的账号可能还没有 `user-<uid>-personal/` 目录，任何依赖
+        目录存在的兜底判据都不该在这里覆盖它。
         """
         self._current_uid = uid
         self._refresh(uid=uid)
@@ -1657,6 +1630,7 @@ class MainWindow(QMainWindow):
                 do_persona=dlg.do_persona,
                 do_memory=dlg.do_memory,
                 sync_delete=dlg.sync_delete,
+                restart=dlg.restart,
             )
         finally:
             self.overlay.stop()
@@ -1745,12 +1719,24 @@ class MainWindow(QMainWindow):
             lines.append("")
             lines.append(rep.error or "切换未完成")
 
+        # 认证写成功 ≠ 客户端真的跟随。未确认 / 未跟随时不能报「切换完成」——
+        # 那正是用户看到「提示完成但客户端没变」的根源：提示比实际状态乐观。
+        not_followed = getattr(rep, "identity_followed", None) is False
+        unconfirmed = getattr(rep, "identity_followed", None) is None and rep.ok
+        settled = rep.ok and not not_followed and not unconfirmed
+
         box = QMessageBox(self)
         box.setWindowTitle("切换到「%s」" % (rep.target_name or "目标账号"))
         box.setIcon(
-            QMessageBox.Icon.Information if rep.ok else QMessageBox.Icon.Warning
+            QMessageBox.Icon.Warning if (not rep.ok or not_followed or unconfirmed)
+            else QMessageBox.Icon.Information
         )
-        box.setText("切换完成" if rep.ok else "切换未完成")
+        box.setText(
+            "切换未完成" if not rep.ok else
+            "客户端未跟随" if not_followed else
+            "待确认" if unconfirmed else
+            "切换完成"
+        )
         box.setInformativeText("\n".join(lines))
         box.exec()
 
@@ -1838,22 +1824,40 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------ 移出账号页
     def _hidden_accounts(self) -> set[str]:
-        """被移出账号页的 uid。
+        """回收站里的 uid（即被移出账号页的账号）。
 
         ★ 这是**展示偏好**，不是删除：凭据库、会话库、账号目录、客户端快照
-          一概不动，所以随时能恢复。真删数据是另一件事，别混进来。
+          一概不动，所以随时能恢复。回收站只多加一个移出时刻，30 天后自动
+          清理名单；数据本身始终保留，不存在误删。
         """
+        # 读回收站时会顺带清掉 30 天前的过期项，并同步移出隐藏名单；
+        # 没有时间戳的老记录不当作过期，升级后不会被误清。
+        uistate.load_account_trash()
         return uistate.load_hidden_accounts()
 
+    def _account_trash(self) -> dict[str, int]:
+        """uid → 移出时刻，读时已自动剔除 30 天前的过期项。"""
+        return uistate.load_account_trash()
+
     def _hide_account(self, uid: str) -> None:
-        """把一个账号移出账号页（只写偏好名单）。当前登录账号不允许移出。"""
+        """把一个账号移入回收站（只写偏好名单 + 时间戳，可恢复）。
+
+        当前登录账号也允许移出：只藏起本工具的入口，不改客户端登录态、
+        不删数据；移出后详情区自动退到列表第一行（见账号页 _render_detail）。
+        """
+        import time
+
         text = str(uid or "").strip()
-        if not text or text == self._account_login_uid():
+        if not text:
             return
         hidden = self._hidden_accounts()
         if text in hidden:
             return
         hidden.add(text)
+        trash = self._account_trash()
+        trash[text] = int(time.time())
+        # 与恢复同序：先写时刻再写名单，杜绝「名单有、时刻无」的中间态
+        uistate.save_account_trash(trash)
         uistate.save_hidden_accounts(hidden)
         before = self._current_uid
         self._rebuild_accounts()
@@ -1864,11 +1868,18 @@ class MainWindow(QMainWindow):
             self._apply_filter()
 
     def _restore_accounts(self) -> None:
-        """把移出的账号全部请回来（只清偏好名单，不碰任何数据）。"""
+        """把回收站里的账号全部请回来（只清偏好名单，不碰任何数据）。"""
         if not self._hidden_accounts():
             return
+        # 顺序：先清时间戳再清名单。反过来会在两次写之间留下「名单有、时刻无」
+        # 的中间态，恰被 load_account_trash 的旧读时清理当成过期项写回名单。
+        uistate.save_account_trash({})
         uistate.save_hidden_accounts(set())
+        # 名单清空后强制重刷账号页：即使没有盘点结果（_rebuild_accounts 会
+        # 提前 return），页脚的「回收站 N 个」也要立刻归零，否则看起来像没恢复。
+        self._refresh_accounts_page()
         self._rebuild_accounts()
+        self._apply_filter()
 
     def _set_share_data(self, on: bool) -> None:
         """「让所有账号共用同一份数据」= 跑一次本机账号对齐。
@@ -1955,9 +1966,8 @@ class MainWindow(QMainWindow):
         if dialog.start() and dialog.exec() and dialog.credential:
             uid = str(dialog.credential.get("uid") or "")
             name = dialog.credential.get("nickname") or uid[:8]
-            # 用户主动重新添加 = 明确要它回到账号页。OAuth 只写 vault、不改
-            # 客户端认证文件，若不清掉此前「移出账号页」的偏好，登录例外
-            # （只看当前认证身份）不会命中它，新账号会一直被过滤掉。
+            # 用户主动重新添加 = 明确要它回到账号页：清掉此前「移出账号页」
+            # 的偏好，否则新收录的账号仍会被名单过滤、一直不显示。
             if uid:
                 hidden = self._hidden_accounts()
                 if uid in hidden:
@@ -2405,7 +2415,7 @@ class MainWindow(QMainWindow):
         侧栏可以切到别的账号只读浏览，但盘点范围与导出口径都跟着登录状态走，
         否则同一台机器上「选谁」会悄悄改变导出的内容。
         """
-        uid = accounts_mod.detect_primary_uid(snapshot=self._labels.snapshot)
+        uid = self._account_login_uid()
         if not uid:
             uid = self._labels.primary_uid or self._current_uid
         if not uid or uid == ALL_ACCOUNTS:
@@ -2514,7 +2524,7 @@ class MainWindow(QMainWindow):
 
         idx = self.cmb_account.findData(self._current_uid)
         if idx < 0:
-            fallback = self._labels.primary_uid or (
+            fallback = self._account_login_uid() or (
                 self._accounts[0].uid if self._accounts else ALL_ACCOUNTS
             )
             idx = self.cmb_account.findData(fallback)
@@ -2595,7 +2605,6 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "保存失败", str(exc))
             return
         self._rebuild_accounts()
-        self.detail.set_labels(self._labels)
         self._apply_filter()
         self._refresh_overview()
 
@@ -2610,7 +2619,10 @@ class MainWindow(QMainWindow):
         self._apply_filter()
 
     def _on_unmapped_only(self, on: bool) -> None:
-        """「⋯ → 只看未注册云端」：叠加在当前档位上的过滤，不改变档位本身。"""
+        """「只看未注册云端」底层过滤：叠加在当前档位上，不改变档位本身。
+
+        菜单入口已撤，方法保留供既有调用；叠加状态由 _only_unmapped 承载。
+        """
         self._only_unmapped = bool(on)
         self._apply_filter()
 
@@ -2668,9 +2680,7 @@ class MainWindow(QMainWindow):
         rows = self._filtered()
         self._rows = rows
         self._selected_record = None
-        # 筛选一变，右栏那条会话未必还在列表里 —— 详情必须跟着清，
-        # 否则会对着一条已经不在当前视图里的会话做删除/恢复
-        self.detail.set_record(None)
+        # 筛选一变，旧选中项未必还在列表里：选中态与动作目标都要清掉。
         # 列表的重建不会主动丢掉 _selected_cid，若它恰好还在新结果里，
         # 重建后会被重新点亮 —— 于是出现「行是绿的、右栏是空的」。先清掉。
         self.card_view.clear_selection()
@@ -2710,24 +2720,8 @@ class MainWindow(QMainWindow):
         bar = getattr(self, "tools_bar", None)
         if bar is not None:
             bar.sync()
-        # 「已隐藏」的恢复入口：没有隐藏项时整项藏起来，不占菜单位
-        act = getattr(self, "act_unhide", None)
-        if act is not None:
-            act.setText(f"显示已隐藏的会话（{len(self._hidden)}）")
-            act.setVisible(bool(self._hidden))
-        # 「只看未注册云端」：数量为 0 且没勾上时收起 —— 一个点进去空白的菜单项
-        # 只会让人以为筛选坏了
-        act_u = getattr(self, "act_unmapped", None)
-        if act_u is not None:
-            n_unmapped = _unmapped_count(base)
-            act_u.setText(
-                f"只看未注册云端（{n_unmapped}）" if n_unmapped else "只看未注册云端"
-            )
-            act_u.setVisible(n_unmapped > 0 or self._only_unmapped)
-            if act_u.isChecked() != self._only_unmapped:
-                act_u.blockSignals(True)
-                act_u.setChecked(self._only_unmapped)
-                act_u.blockSignals(False)
+        # 旧版在这里维护「显示已隐藏会话 / 只看未注册云端」两个菜单项的显隐；
+        # 入口已撤，底层隐藏名单与诊断过滤保留（见 _filtered / _apply_hidden）。
         # 「修复悬挂的空间引用」：悬空项或可补建空间，任一非空才出现
         act_fix = getattr(self, "act_spacefix", None)
         if act_fix is not None:
@@ -2880,7 +2874,7 @@ class MainWindow(QMainWindow):
             elif self._viewing_unscanned_account():
                 tail_note = "该账号本次未盘点：只读浏览已盘点数据，导出固定用当前登录账号"
         if self.stack.currentIndex() == VIEW_TABLE:
-            tail_note = "表格视图，双击一行看详情"
+            tail_note = "表格视图，单击选中"
         if self._scope == SCOPE_DELETED and rows and all(r.has_body for r in rows):
             tail_note += " · 全部可恢复"
         if self._hidden:
@@ -2889,7 +2883,7 @@ class MainWindow(QMainWindow):
             tail_note = (
                 f"已隐藏 {len(self._hidden)} 条 · {tail_note}"
                 if rows
-                else f"已隐藏 {len(self._hidden)} 条云端会话（「⋯」里可恢复显示）"
+                else f"已隐藏 {len(self._hidden)} 条云端会话"
             )
         if self._only_unmapped:
             # 叠加过滤没有页签可看，页脚必须自己说明 —— 否则「已删除 10 条」
@@ -2897,7 +2891,7 @@ class MainWindow(QMainWindow):
             tail_note = (
                 f"只看未注册云端 · {tail_note}"
                 if rows
-                else "当前档没有未注册云端的会话（「⋯」里可取消这个筛选）"
+                else "当前档没有未注册云端的会话"
             )
         self.lbl_foot.setText(f"共 {shown} 条 · {tail_note}")
         # 「未注册云端」不再独占页签，但它是这套工具最要紧的一条警告
@@ -3005,19 +2999,18 @@ class MainWindow(QMainWindow):
     def _set_table_view(self, on: bool) -> None:
         target = VIEW_TABLE if on else VIEW_CARD
         self.stack.setCurrentIndex(target)
-        if self.act_view.isChecked() != bool(on):
-            self.act_view.blockSignals(True)
-            self.act_view.setChecked(bool(on))
-            self.act_view.blockSignals(False)
+        # 「表格视图」菜单入口已撤，视图切换本身保留（外部仍可调用本方法）
+        act = getattr(self, "act_view", None)
+        if act is not None and act.isChecked() != bool(on):
+            act.blockSignals(True)
+            act.setChecked(bool(on))
+            act.blockSignals(False)
         self._render_rows()
         self._update_summary(self._rows)
 
     def _on_card_selected(self, record) -> None:
+        """单击只记录选中项，不再展开详情面板。"""
         self._selected_record = record
-        # 单击即送进右栏。三栏控制台里详情面板就是为「点一条看一条」存在的，
-        # 要求双击才显示详情，等于让用户多点一次才拿到本来就该并排出现的信息
-        self.detail.set_record(record)
-        self.detail.setVisible(record is not None)
 
     def _on_group_toggled(self, node: str, collapsed: bool) -> None:
         """分组折叠变化：只落盘偏好，显隐由列表自己处理完了。
@@ -3034,31 +3027,15 @@ class MainWindow(QMainWindow):
             self._expanded_groups.add(node)
         uistate.save_collapsed(self._collapsed_groups)
         uistate.save_expanded(self._expanded_groups)
-        # 收起时列表已经把选中项清空了，这里同步清掉详情面板指向的那条
+        # 收起时列表已经把选中项清空了，这里同步清掉动作目标
         if collapsed and self.card_view.selected_record is None:
             self._selected_record = None
-            self.detail.set_record(None)
-
-    def _on_detail_closed(self) -> None:
-        self._selected_record = None
-        self.card_view.clear_selection()
-        self.table.clearSelection()
-        self.detail.setVisible(False)
 
     def _on_table_activated(self, index) -> None:
+        """双击只选中这一行；详情面板已从会话页移除。"""
         row = index.row()
-        if 0 <= row < len(self._rows):
-            self._open_detail(self._rows[row])
-
-    def _open_detail(self, record) -> None:
-        """双击 = 把这条送进右栏，而不是弹一个挡住列表的详情框。"""
-        if record is None:
-            return
-        self._selected_record = record
-        self.detail.set_record(record)
-        self.detail.setVisible(True)
-        # 表格里双击时同步点亮列表里的同一行，两个视图的选中态不能各说各话
-        self.card_view.select_cid(record.cid)
+        if 0 <= row < self.table.rowCount():
+            self.table.selectRow(row)
 
     # ============================================================ 物理删除
     def _purge_targets(self) -> list[inventory.SessionRecord]:
@@ -3080,11 +3057,6 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, "物理删除", "请先选中一条会话。")
         return []
 
-    def _purge_one(self, record) -> None:
-        """详情面板里的单条物理清除。入口只在有选中对象时存在。"""
-        if record is not None:
-            self._start_purge([record])
-
     def _purge_selected(self) -> None:
         rows = self._purge_targets()
         if rows:
@@ -3098,7 +3070,7 @@ class MainWindow(QMainWindow):
         self._start_purge(rows)
 
     def _start_purge(self, rows: list[inventory.SessionRecord], cloud: list | None = None) -> None:
-        """物理删除的统一入口 —— 单条 / 勾选 / 全部已删除三个调用点共用。
+        """物理删除的统一入口 —— 勾选 / 全部已删除两个调用点共用。
 
         已删除会话必须分两拨：本地有正文的可以物理删；`transport=cloud` 的删了会被
         云端重新下发（实测 26 条回流：rowid 连续追加在表尾、删除标记原样带回），
@@ -3224,7 +3196,7 @@ class MainWindow(QMainWindow):
                 f"另有 {hidden_n} 条云端会话已从本工具隐藏（本地删不掉，"
                 "客户端重启会把它们重新拉回）。"
             )
-            lines.append("「⋯ → 显示已隐藏的会话」可恢复；要真正删除请到客户端里删并等云端同步。")
+            lines.append("要真正删除请到客户端里删并等云端同步。")
             lines.append("")
         if restarted:
             lines.append("WorkBuddy 已重新启动。")
@@ -3263,8 +3235,7 @@ class MainWindow(QMainWindow):
         box.setIcon(QMessageBox.Icon.Information)
         box.setText(f"这 {n} 条会话来自云端，物理删除会被客户端重新拉回。")
         box.setInformativeText(
-            "将只在本工具里隐藏它们：不写数据库、不动正文，客户端侧边栏不受影响。\n"
-            "随时可用「⋯ → 显示已隐藏的会话」恢复显示。\n\n"
+            "将只在本工具里隐藏它们：不写数据库、不动正文，客户端侧边栏不受影响。\n\n"
             "要真正删除，请在客户端里删除这些会话并等云端同步完成 —— "
             "本地删行反而会抹掉客户端的删除标记，导致它们被重新下发。"
         )
@@ -3465,16 +3436,13 @@ class MainWindow(QMainWindow):
         self.card_view.set_select_mode(True)
         self.btn_batch.setText("退出多选")
         self.batch_bar.setVisible(True)
-        # 关闭详情面板：多选模式下点行只勾选，不会开详情，留着旧内容反而误导
-        self.detail.set_record(None)
-        self.detail.setVisible(False)
 
     def _exit_select_mode(self) -> None:
         if not self._selmode:
             return
         self._selmode = False
         self.card_view.set_select_mode(False)
-        self.btn_batch.setText("批量删除")
+        self.btn_batch.setText("批量管理")
         self.batch_bar.setVisible(False)
 
     def _on_batch_count(self, n: int) -> None:
@@ -3486,7 +3454,22 @@ class MainWindow(QMainWindow):
             self.lbl_batch_cloud.setVisible(True)
             self.lbl_batch_cloud.setText(f"云端 {cloud} · 将隐藏")
         else:
-            self.lbl_batch_cloud.setVisible(False)
+            # 没有云端项时，这枚胶囊改说「可恢复 N」—— 多选「已删除」档时
+            # 用户最关心的就是能一次恢复几条，不必只看一个笼统的「已选 N 项」
+            restorable = sum(1 for r in recs if self._is_restorable(r))
+            if restorable:
+                self.lbl_batch_cloud.setVisible(True)
+                self.lbl_batch_cloud.setText(f"可恢复 {restorable}")
+            else:
+                self.lbl_batch_cloud.setVisible(False)
+        self.btn_batch_restore.setEnabled(
+            any(self._is_restorable(r) for r in recs)
+        )
+
+    @staticmethod
+    def _is_restorable(record) -> bool:
+        """批量恢复的准入：客户端已删除、且本地有正文（空壳恢复出来也没内容）。"""
+        return bool(getattr(record, "is_deleted", False) and getattr(record, "has_body", False))
 
     def _do_batch_delete(self) -> None:
         recs = self.card_view.checked_records()
@@ -3526,16 +3509,25 @@ class MainWindow(QMainWindow):
         self.batch_banner.setVisible(True)
 
     # ============================================================ 恢复
-    def _restore_one(self, record) -> None:
-        """把一条软删除的会话恢复成「活着」。
+    def _do_batch_restore(self) -> None:
+        """多选底栏「批量恢复」：把勾中的可恢复会话一次性恢复。
 
-        只有详情面板会调用它，而详情面板只在选中对象存在时才有内容 ——
-        所以这里不需要「请先选中一条会话」这种空转提示。
+        与单条走同一条链路，差别只在一次关客户端 / 一次备份 / 一次重启。
         """
-        if record is None:
+        recs = [r for r in self.card_view.checked_records() if self._is_restorable(r)]
+        if not recs:
+            return
+        self._restore_records(recs, from_batch=True)
+
+    def _restore_records(self, records: list, from_batch: bool = False) -> None:
+        """恢复一条或多条软删除会话。整批只关一次客户端、只备份一次、只重启一次。
+
+        `from_batch` 只影响文案与收尾（批量完成后退出多选模式）。
+        """
+        if not records:
             return
         try:
-            plan = restore_mod.plan_restore([record])
+            plan = restore_mod.plan_restore(records)
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "无法准备恢复", f"{type(exc).__name__}: {exc}")
             return
@@ -3543,27 +3535,34 @@ class MainWindow(QMainWindow):
             QMessageBox.information(
                 self,
                 "恢复会话",
-                "这条会话在当前库里已经不是删除状态（可能已被客户端恢复）。\n"
+                ("这些会话" if from_batch else "这条会话")
+                + "在当前库里已经不是删除状态（可能已被客户端恢复）。\n"
                 "重新盘点一次即可看到最新状态。",
             )
             return
 
+        n = len(plan.candidates)
         running = winproc.is_running()
         chk = None
         box = QMessageBox(self)
         box.setWindowTitle("恢复会话")
-        box.setText(f"恢复「{record.title or '(未命名会话)'}」？")
+        if from_batch:
+            box.setText(f"恢复选中的 {n} 条会话？")
+        else:
+            box.setText(f"恢复「{records[0].title or '(未命名会话)'}」？")
         body = [
             "清掉删除标记，正文一个字都不动。",
             "写入前会先把会话库备份到 wbsync-backup，需要时能整体回滚。",
         ]
+        if from_batch:
+            body.insert(1, f"整批一次完成：只关一次客户端、只备份一次、只重启一次。")
         if running:
             body.append("WorkBuddy 正在运行，恢复前必须先关掉它（写库会损坏全部会话）。")
             body.append("恢复完成后是否自动重启 WorkBuddy 由下方勾选项决定。")
         box.setInformativeText("\n".join(f"· {b}" for b in body))
         if running:
             chk = QCheckBox(box)
-            restart_option.apply(chk, self._labels, self._labels.primary_uid, "恢复")
+            restart_option.apply(chk, self._labels, self._account_login_uid(), "恢复")
             box.setCheckBox(chk)
         b_yes = box.addButton(
             "关闭并恢复" if running else "恢复", QMessageBox.ButtonRole.AcceptRole
@@ -3641,6 +3640,11 @@ class MainWindow(QMainWindow):
             lines.append("本次未勾选「恢复完成后重启 WorkBuddy」—— 请手动启动 WorkBuddy，恢复的会话才会出现在侧边栏。")
 
         QMessageBox.information(self, "恢复完成", "\n".join(lines))
+        # 批量恢复在多选模式下发起：恢复的会话已从「已删除」档消失，
+        # 退出多选并重新应用筛选，避免底栏停在「已选 N 项」的过时状态。
+        if self._selmode:
+            self._exit_select_mode()
+        self._apply_filter()
         self._refresh()
 
     # ============================================================ 客户端状态
@@ -3680,17 +3684,15 @@ class MainWindow(QMainWindow):
             self.btn_refresh,
             self.btn_export_pkg,
             self.btn_import_pkg,
-            self.btn_more,
             self.btn_purge_deleted,
             self.btn_scan_menu,
         ):
             btn.setEnabled(not busy)
-        self.act_view.setEnabled(not busy)
 
     # ---------------------------------------------------------- 同步包
     def _current_alias(self) -> tuple[str, str]:
         """(别名, uid)。导出恒取当前登录账号，与侧栏选中谁无关。"""
-        uid = accounts_mod.detect_primary_uid(snapshot=self._labels.snapshot)
+        uid = self._account_login_uid()
         if not uid:
             uid = self._labels.primary_uid or ""
         name = self._labels.name_of(uid) if uid else "workbuddy"
@@ -4200,7 +4202,7 @@ class MainWindow(QMainWindow):
         客户端不支持由外部切换登录账号（登录态是 at-rest 信封，切号走服务端接口），
         所以文案只说「回到」，不承诺「切到任意账号」。
         """
-        uid = self._labels.primary_uid
+        uid = self._account_login_uid()
         return self._labels.display(uid) if uid else "当前登录账号"
 
     def _confirm_close(self, auto_restart: bool, action: str = "导入") -> bool:
@@ -4241,7 +4243,7 @@ class MainWindow(QMainWindow):
             "关闭后是否自动重启 WorkBuddy 由下方勾选项决定。"
         )
         chk = QCheckBox(box)
-        restart_option.apply(chk, self._labels, self._labels.primary_uid, action)
+        restart_option.apply(chk, self._labels, self._account_login_uid(), action)
         box.setCheckBox(chk)
         b_yes = box.addButton(f"关闭并{action}", QMessageBox.ButtonRole.AcceptRole)
         box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
@@ -4481,7 +4483,7 @@ class MainWindow(QMainWindow):
 
         ## 「不再询问」之后
         勾过勾选框就把这次的选择记进偏好（`uistate.close_action`），
-        下次直接按它行事、不再弹框；想改回来走「⋯ → 关闭窗口时恢复询问」。
+        下次直接按它行事、不再弹框；想改回来走标题栏「工具 → 关闭窗口时恢复询问」。
         """
         # 启动检查线程可能还在等网络：给它一点时间退出，避免窗口析构时
         # QThread 仍在运行。1.5 秒拿不到就放弃等待，不拖慢关闭。
@@ -4681,7 +4683,7 @@ class MainWindow(QMainWindow):
         return choice
 
     def _remember_close_action(self, action: str, save: bool = True) -> None:
-        """记住「不再询问」的选择，并让「⋯」里的恢复入口显出来。
+        """记住「不再询问」的选择，并让「工具」菜单里的恢复入口显出来。
 
         `save=False` 只给自检用：验界面联动，但绝不改用户真实的偏好文件。
         """

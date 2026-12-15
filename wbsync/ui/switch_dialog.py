@@ -472,6 +472,18 @@ class SwitchAccountDialog(QDialog):
         self.lbl_delete_note.setContentsMargins(22, 0, 0, 0)
         v.addWidget(self.lbl_delete_note)
 
+        self.chk_restart = QCheckBox("切换后自动启动 WorkBuddy")
+        self.chk_restart.setStyleSheet("font-size:13px;")
+        self.chk_restart.setToolTip(
+            "切换会先关闭 WorkBuddy（认证文件在运行中可能被回写，不能热改），\n"
+            "这个开关只决定最后是否自动把它重新打开。\n"
+            "不勾选则切完后保持关闭，登录身份已写好，你手动打开即可。\n"
+            "默认开启；取消勾选会被记住。"
+        )
+        # 默认开启（与加开关前「固定重启」一致）；取消勾选才记住关掉
+        self.chk_restart.setChecked(uistate.load_switch_restart(self._base))
+        v.addWidget(self.chk_restart)
+
         self.chk_memory = QCheckBox("合并长期记忆")
         self.chk_memory.setStyleSheet("font-size:13px;")
         self.chk_memory.setToolTip(
@@ -844,8 +856,9 @@ class SwitchAccountDialog(QDialog):
         if self._step == 0:
             self.lbl_title.setText("切换到哪个账号")
             self.lbl_sub.setText(
-                "切换会关闭并重启 WorkBuddy，登录身份由认证文件决定 —— "
-                "不需要重新扫码，但需要本机存过目标账号的凭据。"
+                "切换会先关闭 WorkBuddy，登录身份由认证文件决定 —— "
+                "不需要重新扫码，但需要本机存过目标账号的凭据；"
+                "是否自动重启可在下一步选择。"
             )
         elif self._step == 1:
             self.lbl_title.setText(
@@ -1025,16 +1038,24 @@ class SwitchAccountDialog(QDialog):
 
         lines.append("· 备份认证文件与数据库到 wbsync-backup")
         lines.append(f"· 关闭 WorkBuddy，把登录身份写成「{name}」")
-        lines.append("· 重新启动 WorkBuddy")
+        if self.restart:
+            lines.append("· 重新启动 WorkBuddy")
+        else:
+            lines.append("· 不再自动启动 WorkBuddy（请稍后手动打开）")
         self.lbl_steps.setText("\n".join(lines))
 
         cred = self._store.get(self._target_uid)
         notes = []
         if cred is not None and cred.expiry_text().startswith("登录已过期"):
             notes.append("目标账号的登录凭据已过期，重启后很可能需要在客户端重新登录一次。")
-        notes.append(
-            "重启后若仍在原账号，说明认证文件被客户端写回 —— 请先完全退出客户端再切一次。"
-        )
+        if self.restart:
+            notes.append(
+                "启动后若仍在原账号，说明认证文件被客户端写回 —— 请先完全退出客户端再切一次。"
+            )
+        else:
+            notes.append(
+                "本次不自动启动；手动打开 WorkBuddy 后登录身份才会生效。"
+            )
         self.lbl_confirm_note.setText("\n".join(notes))
 
     # ------------------------------------------------------------ 结果
@@ -1047,6 +1068,7 @@ class SwitchAccountDialog(QDialog):
             return
         # 只在真正开始切换时记住这次的选择：中途取消不应该改掉偏好
         uistate.save_switch_sync_delete(self.sync_delete, self._base)
+        uistate.save_switch_restart(self.restart, self._base)
         self.accept()
 
     def checked_cids(self) -> list[str]:
@@ -1080,6 +1102,11 @@ class SwitchAccountDialog(QDialog):
     def sync_delete(self) -> bool:
         """是否把各账号的删除标记同步成一致。"""
         return self.chk_delete_sync.isChecked()
+
+    @property
+    def restart(self) -> bool:
+        """切换完成后是否自动启动 WorkBuddy。"""
+        return self.chk_restart.isChecked()
 
     def copy_cids(self) -> list[str] | None:
         """None = 不复制；列表（可能为空）= 复制勾选的这些。"""

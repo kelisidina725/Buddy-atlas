@@ -211,9 +211,10 @@ class SyncPlanDialog(QDialog):
         self._cwd_remaps = list(cwd_remaps or [])
         self._dry_run = False
         # 目标账号只解析一次：会话归属与「重启后进入哪个账号」是同一个判断，
-        # 分两处各调一次 detect_primary_uid 会在用户切号的瞬间给出互相矛盾的文案
+        # 分两处各调一次会在用户切号的瞬间给出互相矛盾的文案。
+        # 统一走实时读认证文件，不认缓存快照 —— 手动切号后缓存会停在旧账号。
         self._labels = accounts.AccountLabels.load()
-        self._target_uid = accounts.detect_primary_uid(snapshot=self._labels.snapshot)
+        self._target_uid = accounts.current_login_uid()
 
         self._on = {
             SEC_SESSIONS: bool(self._sessions),

@@ -481,9 +481,11 @@ def _run_selftest() -> int:
 
         if _vis_uids(["a", "b"], {"b"}, "a") != ["a"]:
             raise RuntimeError("移出的账号没有被剔除")
-        if _vis_uids(["a", "b"], {"b"}, "b") != ["a", "b"]:
-            raise RuntimeError("登录账号被误剔除")
-        lines.append("ui: 移出账号 名单往返 / 过滤 / 恢复 就绪")
+        # v1.24.4 起当前登录账号也可移入回收站：名单是唯一判据，登录身份不再豁免。
+        # 回收站可逆、不删数据，移出后详情区退到列表第一行（见账号页 _render_detail）。
+        if _vis_uids(["a", "b"], {"b"}, "b") != ["a"]:
+            raise RuntimeError("当前登录账号未能移出")
+        lines.append("ui: 移出账号 名单往返 / 过滤 / 恢复 就绪（含当前登录账号）")
 
         # 页脚入口是「移出」唯一的回头路，必须随隐藏数出现/消失。
         # 用独立页面实例验，不动主窗口里正在显示的那一份。

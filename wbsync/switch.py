@@ -48,6 +48,7 @@
 from __future__ import annotations
 
 import os
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -200,7 +201,7 @@ class SwitchPlan:
         if self.do_memory:
             out.append(f"合并长期记忆到「{self.target_name}」")
         out.append(f"把登录身份写成「{self.target_name}」")
-        out.append("重新启动 WorkBuddy")
+        out.append("重新启动 WorkBuddy" if self.restart else "不再自动启动（请稍后手动打开 WorkBuddy）")
         return out
 
 
@@ -214,6 +215,10 @@ class SwitchReport:
     current_uid: str = ""
     auth_backup: Path | None = None
     auth_written: bool = False
+    # 写后校验：认证文件写成功 ≠ 客户端真的跟随（实测客户端会把身份写回原账号）
+    # None = 未校验（未重启 / 未启动）；True = 跟随；False = 未跟随
+    identity_followed: bool | None = None
+    observed_uid: str = ""
     copy_report: copysession.CopyReport | None = None
     deletion_report: deletionsync.DeletionReport | None = None
     persona_report: PersonaReport | None = None
@@ -225,7 +230,10 @@ class SwitchReport:
     def summary(self) -> str:
         if not self.ok:
             return self.error or "切换未完成"
-        parts = [f"已切换到「{self.target_name}」"]
+        if self.identity_followed is False:
+            parts = [f"登录身份已写入「{self.target_name}」，但客户端未跟随"]
+        else:
+            parts = [f"已切换到「{self.target_name}」"]
         if self.copy_report is not None and self.copy_report.copied:
             parts.append(f"复制 {len(self.copy_report.copied)} 条会话")
         if self.deletion_report is not None and self.deletion_report.marked:
@@ -264,7 +272,12 @@ def plan_switch(
     )
     labels = accounts.AccountLabels.load(base)
     plan.target_name = labels.label(target_uid) if target_uid else ""
-    plan.current_uid = authfile.current_uid(base) or labels.primary_uid
+    # 当前登录身份必须与界面同一口径：走 detect_primary_uid 的时间戳仲裁结果
+    # （labels.primary_uid），不再直读认证文件。认证文件与客户端快照可能分叉，
+    # 直读会把「快照才是真身、认证文件滞后」的目标账号误判成 same_account
+    # 而拒绝切换（实测：界面显示克里斯蒂娜，认证文件停在元东，导致元东切不过去）。
+    # 认证文件只作仲裁无结果时的兜底。
+    plan.current_uid = labels.primary_uid or authfile.current_uid(base)
     plan.current_name = labels.label(plan.current_uid) if plan.current_uid else ""
 
     if not target_uid:
@@ -337,6 +350,10 @@ def execute_switch(
         current_uid=plan.current_uid,
         warnings=list(plan.warnings),
     )
+    # 写后校验的基线：切换前客户端快照的写入时刻。重启后若快照晚于它，
+    # 说明客户端真的重新渲染过、认过一次身份，才拿它来判跟随结果。
+    _snap_before = accounts.read_snapshot(base)
+    base_snap_at = _snap_before.saved_at if _snap_before is not None else 0
     if not plan.ready:
         report.error = plan.block_reason or "计划不可执行"
         return report
@@ -507,7 +524,67 @@ def execute_switch(
                 )
 
     report.ok = report.auth_written
+
+    # ---- 10. 写后校验：认不认这份身份，客户端重启后自己说了算
+    # 认证文件写成功不等于切换成功 —— 实测客户端重启后会用自己缓存的会话
+    # 把身份写回原账号（快照晚于认证文件）。只读回看，绝不改文件。
+    if report.ok and plan.restart and report.restarted:
+        observed = _verify_followed(base, plan.target_uid, timeout=8.0)
+        report.observed_uid = observed
+        if observed is None:
+            # 客户端迟迟没回写快照 —— 无法自动确认，如实说明，不谎报成功
+            report.identity_followed = None
+            report.warnings.append(
+                "认证文件已写好，但客户端尚未回写登录快照，无法自动确认它是否已经跟随。"
+                "请打开客户端后在右上角核对当前账号；若不是「" + plan.target_name + "」，"
+                "完全退出后重新打开一次。"
+            )
+        else:
+            report.identity_followed = observed == plan.target_uid
+            if not report.identity_followed:
+                report.warnings.append(
+                    "客户端重启后的登录身份仍是「"
+                    + _label_of(observed, base)
+                    + "」，未跟随本次切换：认证文件已写好，但被客户端自己的会话缓存覆盖。"
+                    "请完全退出客户端后重新打开；若仍是原账号，需在该账号下重新登录一次。"
+                )
     return report
+
+
+def _verify_followed(base, target_uid: str, timeout: float = 8.0) -> str | None:
+    """等客户端重启后"表态"，再回读它实际认的账号。只读。
+
+    ★ 为什么不能写完立刻读：客户端是异步拉起的，重启后要几秒才回写骨架快照。
+      此刻若直接读，快照还是切换前的旧值，按时间戳仲裁会误判成"跟随成功"——
+      等于给没生效的切换盖章。必须等快照写入时刻超过认证文件，才算客户端表态。
+
+    返回：
+      - target_uid / 其它 uid：客户端已表态，认的是谁
+      - None：等待窗口内客户端没回写快照，无法确认（不猜、不谎报）
+    """
+    try:
+        auth_ms = int(authfile.auth_path(base).stat().st_mtime * 1000)
+    except OSError:
+        auth_ms = 0
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        snap = accounts.read_snapshot(base)
+        # 快照晚于认证文件 = 客户端启动后确实重新写过身份，可以据此判定
+        if snap is not None and snap.uid and snap.saved_at > auth_ms:
+            return accounts.detect_primary_uid(base, snapshot=snap)
+        time.sleep(0.4)
+    return None
+
+
+def _label_of(uid: str, base) -> str:
+    """uid → 显示名（给告警文案用；读不到就回退到 uid 前缀）。"""
+    if not uid:
+        return "原账号"
+    try:
+        name = accounts.AccountLabels.load(base).label(uid)
+    except Exception:  # noqa: BLE001 - 告警文案不该反过来让切换失败
+        name = ""
+    return name or uid[:8]
 
 
 def _rollback(report: SwitchReport, base) -> None:

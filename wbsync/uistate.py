@@ -134,6 +134,24 @@ def save_switch_sync_delete(on: bool, base: str | os.PathLike[str] | None = None
     _update({"switch_sync_delete": bool(on)}, base)
 
 
+# ---------------------------------------------------------------- 切换账号：切换后是否自动启动
+# 切换流程无论如何都会先关闭客户端（认证文件运行中可能被回写，热写会打架），
+# 这个开关只控制最后一步「是否把客户端拉起来」。不勾选 = 切完后保持关闭、用户手动打开。
+#
+# 默认开启：与加开关之前的行为一致（原先固定重启），升级上来的人体验不变。
+# 只有用户明确取消勾选才落盘 False。
+
+
+def load_switch_restart(base: str | os.PathLike[str] | None = None) -> bool:
+    """读回「切换后自动启动 WorkBuddy」。键缺失/类型不对一律当开启。"""
+    return bool(_read_all(base).get("switch_restart", True))
+
+
+def save_switch_restart(on: bool, base: str | os.PathLike[str] | None = None) -> None:
+    """只改 switch_restart 这一个键，其余偏好原样保留。"""
+    _update({"switch_restart": bool(on)}, base)
+
+
 # ---------------------------------------------------------------- 关闭窗口的默认动作
 # 关闭时问过一次「退出还是收进托盘」，用户勾上「不再询问」就把**这次的选择**记住：
 # 选托盘的下次直接收进托盘，选退出的下次直接退出，不再弹框。
@@ -207,6 +225,72 @@ def save_hidden_accounts(uids, base: str | os.PathLike[str] | None = None) -> No
         {"hidden_accounts": sorted({str(u).strip() for u in uids if str(u).strip()})},
         base,
     )
+
+
+# ---------------------------------------------------------------- 账号回收站
+# 回收站 = 移出名单 + 移出时刻，保留 30 天可恢复。这里只记账，不删凭据 / 会话 / 目录：
+# 本工具的账号是从四来源动态推导的，没有独立账号库，「真删」无处可删也不该删。
+TRASH_TTL_SECONDS = 30 * 24 * 3600
+
+
+def load_account_trash(base: str | os.PathLike[str] | None = None) -> dict[str, int]:
+    """读回收站：uid → 移出时刻（epoch 秒）。损坏 / 类型不对当空。
+
+    自动清理 30 天前的条目：只对**有时间戳**的项生效，旧版只写名单没时间戳的
+    记录（值 0）永不自动过期，避免升级后老用户的账号悄悄「过期」。
+    """
+    import time as _time
+
+    raw = _read_all(base).get("account_trash")
+    if not isinstance(raw, dict):
+        return {}
+    now = int(_time.time())
+    kept: dict[str, int] = {}
+    for key, value in raw.items():
+        uid = str(key).strip()
+        if not uid:
+            continue
+        try:
+            at = int(value)
+        except (TypeError, ValueError):
+            at = 0
+        # 只对有时间戳且已满 30 天的项过期；值 0（旧版遗留）永不自动过期
+        if at > 0 and now - at >= TRASH_TTL_SECONDS:
+            continue
+        kept[uid] = at
+    # 读函数不写盘：此前在这里 _update 会把 hidden_accounts 按过期项重写一遍，
+    # 而 _hidden_accounts() 每次调用都会经过这里 —— 恢复刚清空名单，紧随其后的
+    # 一次读取又用旧快照写回，界面就出现「恢复了又变回去」。过期清理解耦到
+    # save 侧与启动时统一做，读路径保持纯净。
+    return kept
+
+
+def save_account_trash(
+    entries: dict[str, int], base: str | os.PathLike[str] | None = None
+) -> None:
+    """整体替换回收站时间戳（其余偏好原样保留）。
+
+    写盘时顺带剔除已过期项 —— 清理只发生在写路径，读路径（load_account_trash）
+    保持纯净，避免"读一次就改一次盘"把刚恢复的名单又写回去。
+    """
+    import time as _time
+
+    now = int(_time.time())
+    cleaned: dict[str, int] = {}
+    for u, t in entries.items():
+        uid = str(u).strip()
+        if not uid:
+            continue
+        try:
+            at = int(t)
+        except (TypeError, ValueError):
+            at = 0
+        # 值 0 是旧版遗留（只写名单没时刻），保留且不自动过期；
+        # 有时刻且满 30 天的这里直接不写，等同于清理。
+        if at > 0 and now - at >= TRASH_TTL_SECONDS:
+            continue
+        cleaned[uid] = at
+    _update({"account_trash": cleaned}, base)
 
 
 # ---------------------------------------------------------------- 窗口尺寸

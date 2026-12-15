@@ -292,19 +292,22 @@ def detect_primary_uid(
     base: str | os.PathLike[str] | None = None,
     snapshot: Snapshot | None = None,
 ) -> str:
-    """主账号 = 「客户端自己说是谁」> 「最近还在用」。
+    """主账号 = 「认证文件与客户端快照中写入更晚的那个」> 「最近还在用」。
 
     ⚠️ 不能简单取 `user-<uid>-personal` 里的第一个：多账号机器上这个目录会有多个
        （切换过账号就留下一个），按名字排序取到的是历史账号，界面上就会把
        「本机账号」标到错的人头上。
 
-    判据按可靠性排序：
-      0. **认证文件里 `account.uid`** —— 这才是客户端真正在用的身份，
-         切完账号立刻生效，不用等客户端启动后回写快照；同样要校验目录存在
-      1. 骨架快照的 `primary.uid` —— 客户端切号后亲自写的，最权威；
-         但要校验该 uid 在本机仍有目录，否则会选中一个被清空的历史账号
-      2. 侧边栏快照的 savedAt —— 客户端每次启动/切换都会写，反映"上次用的是谁"
-      3. persona 目录 mtime —— 兜底
+    判据：
+      0. 认证文件 `account.uid` 与骨架快照 `primary.uid` 时间戳仲裁 —— 这两个
+         信号分别来自「切换流程写入的身份」与「客户端渲染进程认定的身份」，
+         切号时未必同时更新：实测有「客户端实际停在快照账号、认证文件却停在
+         另一次写入的账号」的情形，单认任何一个都会与客户端显示对不上。
+         两者都有效且指向不同账号时，取写入时刻更近的那个 —— 切换刚完成时
+         认证文件先落盘，客户端重启回写快照后则快照更新，两个时刻都能得到
+         与客户端一致的身份。两者都要校验本机仍有该账号目录。
+      1. 侧边栏快照的 savedAt —— 客户端每次启动/切换都会写，反映"上次用的是谁"
+      2. persona 目录 mtime —— 兜底
     """
     from . import authfile, sidebar
 
@@ -319,20 +322,30 @@ def detect_primary_uid(
             (root / f"user-{uid}-personal").is_dir() or (root / uid).is_dir()
         )
 
-    # 0. 认证文件（切换账号的唯一权威来源，写入即生效）
+    # 0. 认证文件 vs 客户端快照：都有效且指向不同账号时按时间戳仲裁
+    snap = snapshot if snapshot is not None else read_snapshot(base)
+    snap_uid = snap.uid if (snap is not None and _has_dir(snap.uid)) else ""
     auth_uid = authfile.current_uid(base)
-    if _has_dir(auth_uid):
+    if not _has_dir(auth_uid):
+        auth_uid = ""
+
+    if auth_uid and snap_uid and auth_uid != snap_uid:
+        # 快照 saved_at 是毫秒；认证文件以 mtime 为写入时刻，统一到毫秒再比。
+        # 快照后写 → 客户端已回写新身份，认快照；否则认认证文件（切换刚落盘）。
+        try:
+            auth_ms = int(authfile.auth_path(base).stat().st_mtime * 1000)
+        except OSError:
+            auth_ms = 0
+        return snap_uid if snap.saved_at > auth_ms else auth_uid
+    if auth_uid:
         return auth_uid
+    if snap_uid:
+        return snap_uid
 
     snaps = sidebar.load_all(base)
     uuid_pat = re.compile(
         r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I
     )
-
-    # 1. 客户端快照（校验目录存在，避免指向已清空的账号）
-    snap = snapshot if snapshot is not None else read_snapshot(base)
-    if snap is not None and snap.uid and _has_dir(snap.uid):
-        return snap.uid
 
     persona: list[tuple[str, float]] = []
     plain: list[tuple[str, float]] = []
@@ -360,6 +373,25 @@ def detect_primary_uid(
     if snaps:
         return max(snaps.items(), key=lambda kv: kv[1].saved_at)[0]
     return ""
+
+
+def current_login_uid(base: str | os.PathLike[str] | None = None) -> str:
+    """此刻客户端登录的账号 —— 实时读认证文件顶层 `account.uid`。
+
+    这是全应用「现在登的是谁」的**唯一权威口径**。所有需要当前账号的地方
+    （盘点、导出、切换向导、账号页徽标、名单过滤）都走这里，不要各自调
+    `detect_primary_uid(snapshot=缓存)`：那份 snapshot 只在启动/切换/外部监听
+    三处重载，客户端在监听之外被手动切号时就停在旧值。
+
+    认证文件读不到（写入中间态 / 刚登出 / 文件短暂缺失）时才回落仲裁，
+    不让界面空白；正常路径永远以认证文件为准。
+    """
+    from . import authfile
+
+    live = authfile.current_uid(base)
+    if live:
+        return live
+    return detect_primary_uid(base)
 
 
 # ---------------------------------------------------------------- 名单并集
