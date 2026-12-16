@@ -96,7 +96,7 @@ jobs:
           # 注意：Gitee 对「尚无该 tag 的发行版」返回 HTTP 200 且 body 为 null，
           # 不能只看状态码。已有发行版时对比附件，只补传缺失的文件。
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
-          import json, os
+          import json, os, sys
 
           with open("gitee_release.json", encoding="utf-8") as f:
               data = json.load(f)
@@ -113,12 +113,16 @@ jobs:
                   print("__GITEE_MISSING_EOF__")
               else:
                   print("missing=")
-              print(f"已有 Gitee 发行版 id={data['id']}，待补传 {len(missing)} 个附件。")
+              # 给人看的日志走 stderr：stdout 只写 GITHUB_OUTPUT 的 key=value
+              print(
+                  f"已有 Gitee 发行版 id={data['id']}，待补传 {len(missing)} 个附件。",
+                  file=sys.stderr,
+              )
           else:
               print("exists=false")
               print("release_id=")
               print("missing=")
-              print("Gitee 尚无该 tag 的发行版，将新建。")
+              print("Gitee 尚无该 tag 的发行版，将新建。", file=sys.stderr)
           PY
 
       - name: Create Gitee Release
