@@ -1,4 +1,5 @@
-下载地址：推荐 Gitee：https://gitee.com/kelisidina725/buddy-atlas/releases/latest；GitHub：https://github.com/kelisidina725/Buddy-atlas/releases/latest
+下载地址：推荐 Gitee：https://gitee.com/kelisidina725/buddy-atlas/releases/latest；
+GitHub：https://github.com/kelisidina725/Buddy-atlas/releases/latest
 
 # Buddy-atlas
 
