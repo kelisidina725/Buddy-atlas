@@ -792,7 +792,7 @@ class AccountsPage(HeadedPage):
         self.btn_more = QToolButton()
         self.btn_more.setObjectName("IconButtonGhost")
         self.btn_more.setIcon(icons.glyph_icon("more", TEXT_SECONDARY, 16))
-        self.btn_more.setToolTip("改名 / 打开数据目录")
+        self.btn_more.setToolTip("改名 / 打开数据目录 / 维护工具")
         self.btn_more.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.btn_more.setFixedSize(34, 34)
         menu = QMenu(self)
@@ -810,6 +810,9 @@ class AccountsPage(HeadedPage):
             item.setVisible(_SHOW_ALIGN_OPTION)
         for item in (self._sep_share, self._act_share):
             item.setVisible(_SHOW_SHARE_OPTION)
+        # 公开给主窗口：维护类低频入口（空间修复 / 映射库修复 / 关闭询问）
+        # 统一挂在这张菜单末尾，标题栏不再单独放「工具」菜单。
+        self.more_menu = menu
         self.btn_more.setMenu(menu)
         tools.addWidget(self.btn_more)
 

@@ -50,7 +50,7 @@ Windows 上的本地会话与配置管理工具。它读 WorkBuddy 客户端存�
 
 免安装版关掉程序后覆盖同名文件即可；安装包会沿用原安装目录就地升级。程序不会自动替换正在运行的 exe。查不到或连不上 GitHub、Gitee 都不影响其它功能。
 
-Gitee 仓库只做代码与 tag 的镜像同步；Release 附件由 GitHub Actions 复用，不重新构建：`.github/workflows/gitee-release.yml` 在 GitHub Release 发布后下载 `Buddy-atlas.exe` 和 `Buddy-atlas-Setup.exe`，调用 Gitee API 建同 tag 的发行版并上传附件。需要在 GitHub 仓库 Secrets 里配置 `GITEE_TOKEN`（Gitee 私人令牌，需 projects 权限）；已发布的旧版本可以在 Actions 里手动触发 `Sync Release to Gitee` 并填 tag 补同步。Gitee 单个附件上限 100MB、单仓库附件总量 1GB，发版较多时需清理旧版附件。
+Gitee 仓库只做代码与 tag 的镜像同步；Release 附件由本地发布脚本 `.workbuddy/publish_release.py` 在发 GitHub Release 后一并同步，不重新构建：脚本在同一台机器上复用 `release/` 里的 `Buddy-atlas.exe` 和 `Buddy-atlas-Setup.exe`，调用 Gitee API 建同 tag 的发行版并上传附件，再回读校验名称与大小（已存在且一致则跳过，幂等）。本机需提供 Gitee 私人令牌（projects 权限）：环境变量 `GITEE_TOKEN`，或写入已在 gitignore 内的 `.workbuddy/gitee_token.txt`。单独补传旧版本用 `--gitee-only`（只同步 Gitee）、`--skip-gitee`（只发 GitHub）、`--replace-asset`（附件名存在但大小不一致时删除后重传）。Gitee 单个附件上限 100MB、单仓库附件总量 1GB，发版较多时需清理旧版附件。两个平台的 Release 说明末尾都会固定附一行推荐地址 `https://gitee.com/kelisidina725/buddy-atlas/releases/latest`（不带版本号，永远指向最新一版）。
 
 ## 看懂会话页的分档
 

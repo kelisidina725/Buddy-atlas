@@ -30,7 +30,7 @@ from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QCloseEvent
+from PySide6.QtGui import QAction, QCloseEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -781,7 +781,7 @@ class MainWindow(QMainWindow):
         self._current_uid = self._labels.primary_uid or ALL_ACCOUNTS
         # 默认**只盘当前账号**：全量 96 条里有 52 条属于别的账号，
         # 每次打开都为它们算一遍指纹纯属浪费（4.7s vs 0.2s）。
-        # 要看全部账号时从「重新盘点 ▾」里选，或直接在下拉里切过去（会自动重盘）。
+        # 要看全部账号时从「重新盘点」旁「+」下拉里选，或直接在下拉里切过去（会自动重盘）。
         self._scan_uid = "" if self._current_uid == ALL_ACCOUNTS else self._current_uid
         self._scope = SCOPE_VISIBLE
         # 「只看未注册云端」是叠加在当前档位上的诊断过滤器，不是第六个档位。
@@ -799,7 +799,7 @@ class MainWindow(QMainWindow):
         self._tray: QSystemTrayIcon | None = None
         self._tray_hinted = False
         # 「不再询问」记住的关闭动作（tray / quit / 空=每次询问）。
-        # 记住之后 closeEvent 不再弹框，直接按这个值行事；入口在标题栏「工具」菜单里可改回询问。
+        # 记住之后 closeEvent 不再弹框，直接按这个值行事；入口在账号页「⋯」菜单里可改回询问。
         self._close_action = uistate.load_close_action()
         # 导入编排状态：待执行的导入参数、客户端 exe 路径、是否自动重启
         self._pending_import: tuple = ([], True, False)
@@ -958,6 +958,14 @@ class MainWindow(QMainWindow):
         self.accounts_page.share_toggled.connect(self._set_share_data)
         self.accounts_page.restore_accounts_requested.connect(self._restore_accounts)
         self.accounts_page.remove_account_requested.connect(self._hide_account)
+        # 低频维护入口挂到账号页「⋯」菜单末尾：原在标题栏「工具」菜单里的
+        # 空间修复 / 映射库修复 / 恢复关闭询问，按条件显隐的逻辑不变。
+        menu = self.accounts_page.more_menu
+        menu.addSeparator()
+        menu.addAction(self.act_spacefix)
+        menu.addAction(self.act_edgerepair)
+        menu.addSeparator()
+        menu.addAction(self.act_close_ask)
         return self.accounts_page
 
     def _build_backup_page(self) -> QWidget:
@@ -1180,8 +1188,8 @@ class MainWindow(QMainWindow):
         self.txt_search.textChanged.connect(self._apply_filter)
         acts.addWidget(self.txt_search)
 
-        # 「重新盘点」按设计稿显示为文字按钮：点了就盘当前登录账号，
-        # 不再先开 34px 的图标下拉。低频的「清空指纹缓存重盘」移到标题栏菜单。
+        # 「重新盘点」按设计稿显示为文字按钮：点了就盘当前登录账号。
+        # 紧挨一个「+」按钮，把两个盘点方式都收进下拉里。
         self.btn_refresh = QToolButton()
         self.btn_refresh.setObjectName("IconButton")
         self.btn_refresh.setIcon(icons.glyph_icon("refresh", TEXT_SECONDARY, 15))
@@ -1196,6 +1204,25 @@ class MainWindow(QMainWindow):
         # 旧名字保留：原有代码/测试按 btn_scan_menu 找这颗按钮
         self.btn_scan_menu = self.btn_refresh
         acts.addWidget(self.btn_refresh)
+
+        self.btn_refresh_more = QToolButton()
+        self.btn_refresh_more.setObjectName("IconButton")
+        self.btn_refresh_more.setIcon(icons.glyph_icon("plus", TEXT_SECONDARY, 12))
+        self.btn_refresh_more.setFixedHeight(BUTTON_HEIGHT)
+        self.btn_refresh_more.setFixedWidth(30)
+        self.btn_refresh_more.setStyleSheet("QToolButton#IconButton { padding: 0; }")
+        self.btn_refresh_more.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_refresh_more.setPopupMode(
+            QToolButton.ToolButtonPopupMode.InstantPopup
+        )
+        self.btn_refresh_more.setToolTip("更多盘点方式：重新盘点 / 清空指纹缓存并重新盘点")
+        refresh_menu = QMenu(self.btn_refresh_more)
+        self.act_rescan = refresh_menu.addAction("重新盘点")
+        self.act_rescan.triggered.connect(self._rescan_current)
+        self.act_rescan_fresh = refresh_menu.addAction("清空指纹缓存并重新盘点")
+        self.act_rescan_fresh.triggered.connect(self._rescan_fresh)
+        self.btn_refresh_more.setMenu(refresh_menu)
+        acts.addWidget(self.btn_refresh_more)
 
         self.btn_import_pkg = QPushButton("  导入同步包")
         self.btn_import_pkg.setIcon(icons.glyph_icon("inbox_down", TEXT_SECONDARY, 14))
@@ -1214,16 +1241,13 @@ class MainWindow(QMainWindow):
         self.btn_export_pkg.clicked.connect(self._export_package)
         acts.addWidget(self.btn_export_pkg)
 
-        # 工具栏不再放「⋯」：低频/排障入口收进标题栏的「工具」菜单。
-        # 表格视图、导入旧格式包、显示已隐藏会话、只看未注册云端四个入口撤掉，
-        # 底层实现（视图切换 / 导入 / 隐藏名单 / 诊断过滤）保留，不在这里重建按钮。
-        tools_menu = self.menuBar().addMenu("工具")
-        # 清空指纹缓存后重盘 —— 怀疑缓存不对时使用（原在「重新盘点」的下拉里）
-        tools_menu.addAction("清空指纹缓存并重新盘点").triggered.connect(self._rescan_fresh)
-        tools_menu.addSeparator()
+        # 标题栏不再放「工具」菜单：低频/排障动作都挂到账号页「⋯」菜单里
+        # （见 _build_accounts_page）；「清空指纹缓存并重新盘点」已收进
+        # 会话页「重新盘点」旁的「+」下拉。下面这些 QAction 先建好，
+        # 显隐仍由 _apply_filter / _remember_close_action 按条件控制。
+        self.act_spacefix = QAction("修复悬挂的空间引用", self)
         # 跨机导入会连源机的 space_id 一起搬进来，本机没有那行空间 → 客户端挂不上分组。
         # 这条是数据修复动作（要写库），只在确实有悬空项时出现，且必须先关客户端。
-        self.act_spacefix = tools_menu.addAction("修复悬挂的空间引用")
         self.act_spacefix.setToolTip(
             "把指向本机不存在空间的会话，按目录改挂到本机同名空间；"
             "匹配不到的置空，让客户端按目录自己归组"
@@ -1232,16 +1256,15 @@ class MainWindow(QMainWindow):
         self.act_spacefix.setVisible(False)
         # 云端映射库损坏（旧版并发写库留下的页级错位）时出现的修复入口。
         # 与空间修复同类：写库动作，只在确实检测到损坏时出现，且必须先关客户端。
-        self.act_edgerepair = tools_menu.addAction("修复云端映射库")
+        self.act_edgerepair = QAction("修复云端映射库", self)
         self.act_edgerepair.setToolTip(
             "重建被写坏的 edge-sync-mapping 库：按主键去重、校验完整性后替换；写前整库备份"
         )
         self.act_edgerepair.triggered.connect(self._fix_edge_db)
         self.act_edgerepair.setVisible(False)
-        tools_menu.addSeparator()
         # 「不再询问」是单向的：勾过之后连对话框都不再出现，回头路必须留在界面上，
         # 否则用户想改回来只能去翻 wbsync-ui.json。没记住过就不显示，免得占位。
-        self.act_close_ask = tools_menu.addAction("关闭窗口时恢复询问")
+        self.act_close_ask = QAction("关闭窗口时恢复询问", self)
         self.act_close_ask.setToolTip("取消「不再询问」，下次关窗口重新问你退出还是最小化")
         self.act_close_ask.triggered.connect(self._reset_close_action)
         self.act_close_ask.setVisible(bool(self._close_action))
@@ -4483,7 +4506,7 @@ class MainWindow(QMainWindow):
 
         ## 「不再询问」之后
         勾过勾选框就把这次的选择记进偏好（`uistate.close_action`），
-        下次直接按它行事、不再弹框；想改回来走标题栏「工具 → 关闭窗口时恢复询问」。
+        下次直接按它行事、不再弹框；想改回来走账号页「⋯ → 关闭窗口时恢复询问」。
         """
         # 启动检查线程可能还在等网络：给它一点时间退出，避免窗口析构时
         # QThread 仍在运行。1.5 秒拿不到就放弃等待，不拖慢关闭。
@@ -4683,7 +4706,7 @@ class MainWindow(QMainWindow):
         return choice
 
     def _remember_close_action(self, action: str, save: bool = True) -> None:
-        """记住「不再询问」的选择，并让「工具」菜单里的恢复入口显出来。
+        """记住「不再询问」的选择，并让账号页「⋯」菜单里的恢复入口显出来。
 
         `save=False` 只给自检用：验界面联动，但绝不改用户真实的偏好文件。
         """
