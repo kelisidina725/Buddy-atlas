@@ -1,15 +1,16 @@
 """「检查更新」对话框。
 
 只做一件事：查一次最新 Release，把当前版本、最新版本、发布说明和
-GitHub 下载地址摆出来。已是最新版本时收起发布说明与两个直接下载按钮，
-只留一个「去 GitHub」入口。程序内不下载、不安装，所有下载入口都指向
-GitHub —— Release 页面、免安装版 exe、Setup 安装包三个链接。
+下载入口摆出来。底部固定并排展示「去 GitHub 下载」「去 Gitee 下载」
+两个 Release 页面入口，不按查到的渠道切换或隐藏；已是最新版本时收起
+发布说明，两个入口照常都在。弹窗不单列安装包附件按钮，程序内不下载、
+不安装。
 
 启动时另有一次静默检查（见 main_window），这里则是用户主动点开，
 所以每次打开都会重新查一次，避免显示过期的版本信息。
 
 查询放在 QThread 里：网络慢或者连不上时，主界面不能跟着卡住；
-失败时始终留着「去 GitHub 下载」这条手动兜底。
+两个渠道都查不到时，GitHub 与 Gitee 的手动下载入口都留着。
 """
 from __future__ import annotations
 
@@ -177,23 +178,15 @@ class UpdateDialog(QDialog):
 
         row = QHBoxLayout()
         row.setSpacing(8)
-        # 三个入口都是 GitHub 官方地址：想自己挑版本/看说明去 Release 页，
-        # 想直接拿文件就点对应附件。
+        # 两个渠道的 Release 页面入口始终并排展示，不按渠道切换或隐藏。
         self.btn_page = QPushButton("去 GitHub 下载")
         self.btn_page.setObjectName("Primary")
-        self.btn_page.setVisible(False)
         self.btn_page.clicked.connect(self._open_page)
         row.addWidget(self.btn_page)
 
-        self.btn_portable = QPushButton("免安装版 exe")
-        self.btn_portable.setVisible(False)
-        self.btn_portable.clicked.connect(self._open_portable)
-        row.addWidget(self.btn_portable)
-
-        self.btn_setup = QPushButton("安装包 Setup")
-        self.btn_setup.setVisible(False)
-        self.btn_setup.clicked.connect(self._open_setup)
-        row.addWidget(self.btn_setup)
+        self.btn_gitee = QPushButton("去 Gitee 下载")
+        self.btn_gitee.clicked.connect(self._open_gitee)
+        row.addWidget(self.btn_gitee)
 
         self.btn_retry = QPushButton("重试")
         self.btn_retry.setVisible(False)
@@ -217,10 +210,6 @@ class UpdateDialog(QDialog):
         self.lbl_state.setText("正在检查更新…")
         self.lbl_detail.setText(f"正在访问 {updater.LATEST_API}")
         self.notes.setVisible(False)
-        self.btn_page.setVisible(False)
-        self.btn_page.setText("去 GitHub 下载")
-        self.btn_portable.setVisible(False)
-        self.btn_setup.setVisible(False)
         self.btn_retry.setVisible(False)
         self.btn_close.setEnabled(True)
         self._checker = _CheckWorker(self)
@@ -235,18 +224,17 @@ class UpdateDialog(QDialog):
         self._info = info
 
         notes: list[str] = []
-        # API 撞限额时降级读的是 Atom feed，版本与直链仍可用，只说明来源。
-        if info.from_fallback:
+        # GitHub 两条路都不通时已切到 Gitee 备用渠道；API 撞限额但仍走
+        # GitHub 时降级读的是 Atom feed，版本与直链仍可用，只说明来源。
+        if info.from_gitee:
+            notes.append("GitHub 暂时不可用，版本信息来自备用渠道 Gitee。")
+        elif info.from_fallback:
             notes.append("版本信息来自备用来源（GitHub 接口暂时不可用）。")
-
         local = updater.parse_version(__version__) or (0, 0, 0)
-        # 已是最新时不再铺发布说明和直接下载按钮，只留 GitHub 一个出口；
-        # 有新版本（或标签无法比较）才展示完整说明与两个附件入口。
+        # 已是最新时收起发布说明，两个渠道的下载入口照常都在；
+        # 有新版本（或标签无法比较）才展示完整说明。
         is_latest = info.version is not None and not updater.is_newer(info.version, local)
 
-        self.btn_page.setVisible(True)
-        self.btn_portable.setVisible(not is_latest and bool(info.portable_url))
-        self.btn_setup.setVisible(not is_latest and bool(info.installer_url))
         self.notes.setVisible(not is_latest)
         if not is_latest:
             # 发布说明是 Markdown（标题 + 列表）。交给 _NotesView 自己按行渲染，
@@ -256,19 +244,16 @@ class UpdateDialog(QDialog):
 
         if updater.is_newer(info.version, local):
             label = info.version and ".".join(str(x) for x in info.version)
-            self.btn_page.setText("去 GitHub 下载")
             self.lbl_state.setText(f"发现新版本 v{label or info.tag}")
             self.lbl_detail.setText(
-                " ".join(notes + ["到 GitHub 下载：Release 页面可选版本，两个附件直接取文件。"])
+                " ".join(notes + ["打开 Release 页面，按需取安装包或免安装版。"])
             )
         elif info.version is None:
-            self.btn_page.setText("去 GitHub 下载")
             self.lbl_state.setText(f"最新版本：{info.tag}")
             self.lbl_detail.setText(
                 " ".join(notes + ["这个标签不是数字版本号，无法自动比较，可以到 Release 页面确认。"])
             )
         else:
-            self.btn_page.setText("去 GitHub")
             self.lbl_state.setText(f"已是最新版本 v{__version__}")
             # 程序内没有挑旧版本的入口，别在文案里许诺一个到不了的地方
             self.lbl_detail.setText(" ".join(notes) or "无需更新，当前就是最新版本。")
@@ -277,11 +262,7 @@ class UpdateDialog(QDialog):
         self.lbl_state.setText("检查更新没成功")
         self.lbl_detail.setText(reason)
         self.notes.setVisible(False)
-        self.btn_portable.setVisible(False)
-        self.btn_setup.setVisible(False)
         self.btn_retry.setVisible(True)
-        # 查不到版本也照样能去 GitHub，手动兜底始终在。
-        self.btn_page.setVisible(True)
 
     # ------------------------------------------------------------ 外部入口
 
@@ -289,16 +270,10 @@ class UpdateDialog(QDialog):
         QDesktopServices.openUrl(QUrl(url))
 
     def _open_page(self) -> None:
-        url = self._info.page_url if self._info else updater.RELEASES_PAGE
-        self._open(url)
+        self._open(updater.RELEASES_PAGE)
 
-    def _open_portable(self) -> None:
-        if self._info is not None and self._info.portable_url:
-            self._open(self._info.portable_url)
-
-    def _open_setup(self) -> None:
-        if self._info is not None and self._info.installer_url:
-            self._open(self._info.installer_url)
+    def _open_gitee(self) -> None:
+        self._open(updater.GITEE_RELEASES_PAGE)
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt 命名
         if self._checker is not None and self._checker.isRunning():

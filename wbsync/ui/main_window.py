@@ -1033,8 +1033,8 @@ class MainWindow(QMainWindow):
     def _check_update_on_startup(self) -> None:
         """启动后静默查一次版本：查到新版才提示，失败什么都不做。
 
-        只读 GitHub 的 Release 元数据，不下载任何东西；线程跑完就丢，
-        不阻塞启动、不影响盘点。
+        只读 Release 元数据（GitHub 优先，不通切 Gitee），不下载任何东西；
+        线程跑完就丢，不阻塞启动、不影响盘点。
         """
         if self._update_checker is not None and self._update_checker.isRunning():
             return
@@ -1058,7 +1058,7 @@ class MainWindow(QMainWindow):
         )
         self.update_banner.setVisible(True)
         self.btn_update.setText(f"有新版本 v{label}")
-        self.btn_update.setToolTip("启动时查到新版本，点开查看 GitHub 下载地址")
+        self.btn_update.setToolTip("启动时查到新版本，点开查看下载地址")
 
     def _go(self, key: int) -> None:
         # 离开会话页时退出多选模式，避免勾选框与状态残留在别的页面背后

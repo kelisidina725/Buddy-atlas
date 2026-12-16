@@ -6,13 +6,16 @@
 Release 元数据，只把版本号、发布说明和下载地址显示出来。
 下载交给浏览器，程序内不下载、不校验、不安装，也不发送本机数据。
 
-两个只读数据源：
+三个只读数据源（GitHub 优先，全不通再切 Gitee）：
   - api.github.com 的 releases/latest：字段全、带附件直链，优先用；
     但未认证请求按出口 IP 限额 60 次/小时，共享代理（Clash 等）的出口
     很容易撞满 → HTTP 403。
   - github.com 的 releases.atom：网页 feed，不占 API 配额；API 报错时
     降级读它，拿得到版本号与发布说明，但没有附件元数据。附件名固定，
     此时按 GitHub 的固定下载地址拼出两个直链。
+  - gitee.com/api/v5 的 releases/latest：GitHub 两条路都不通时的备用
+    渠道，返回的 Release 页面与附件直链也一并指向 Gitee，点下载不再
+    依赖 GitHub。匿名调用同样有限流（403/429），失败时如实报错。
 
 打包配置 wbsync.spec 原先为了「纯离线」排掉了 urllib.request、http、
 email 和 libssl/libcrypto 两个 DLL。现在要放行它们，否则源码里能跑、
@@ -30,10 +33,16 @@ from dataclasses import dataclass
 from typing import Iterable
 
 REPO = "kelisidina725/Buddy-atlas"
+GITEE_REPO = "kelisidina725/buddy-atlas"
 LATEST_API = f"https://api.github.com/repos/{REPO}/releases/latest"
 ATOM_FEED = f"https://github.com/{REPO}/releases.atom"
 RELEASES_PAGE = f"https://github.com/{REPO}/releases/latest"
 DOWNLOAD_PAGE = f"https://github.com/{REPO}/releases/latest/download"
+GITEE_LATEST_API = (
+    f"https://gitee.com/api/v5/repos/{GITEE_REPO}/releases/latest"
+)
+GITEE_RELEASES_PAGE = f"https://gitee.com/{GITEE_REPO}/releases/latest"
+GITEE_DOWNLOAD_PAGE = f"https://gitee.com/{GITEE_REPO}/releases/download"
 _USER_AGENT = "Buddy-atlas-update-check"
 _ATOM_NS = "{http://www.w3.org/2005/Atom}"
 
@@ -56,16 +65,23 @@ class ReleaseInfo:
     page_url: str
     notes: str
     published_at: str
-    # 免安装单文件与 Setup 安装包的 GitHub 直链；Atom 降级时按固定地址拼。
+    # 免安装单文件与 Setup 安装包的直链；Atom 降级时按固定地址拼。
     portable_url: str = ""
     installer_url: str = ""
     # "api" = 来自 releases/latest，字段齐全；"atom" = API 失败后降级读
-    # releases.atom 的兜底结果：版本号与说明可用，附件直链靠固定地址拼。
+    # releases.atom 的兜底结果：版本号与说明可用，附件直链靠固定地址拼；
+    # "gitee" = GitHub 两条路都不通时切到 Gitee 的 releases/latest。
     source: str = "api"
+    # "github" = 主渠道；"gitee" = 备用渠道，页面和直链都指向 Gitee。
+    channel: str = "github"
 
     @property
     def from_fallback(self) -> bool:
         return self.source == "atom"
+
+    @property
+    def from_gitee(self) -> bool:
+        return self.channel == "gitee"
 
 
 def parse_version(text: str) -> tuple[int, int, int] | None:
@@ -91,24 +107,28 @@ def fixed_asset_url(name: str) -> str:
     return f"{DOWNLOAD_PAGE}/{name}"
 
 
-def _request(url: str) -> urllib.request.Request:
+def gitee_fixed_asset_url(tag: str, name: str) -> str:
+    """Gitee 发行版附件地址：/releases/download/<tag>/<文件名>。"""
+    return f"{GITEE_DOWNLOAD_PAGE}/{tag}/{name}"
+
+
+def _request(
+    url: str, accept: str = "application/vnd.github+json"
+) -> urllib.request.Request:
     return urllib.request.Request(
         url,
-        headers={
-            "User-Agent": _USER_AGENT,
-            "Accept": "application/vnd.github+json",
-        },
+        headers={"User-Agent": _USER_AGENT, "Accept": accept},
     )
 
 
-def _urlopen(url: str, timeout: float):
+def _urlopen(url: str, timeout: float, accept: str = "application/vnd.github+json"):
     """先走系统代理；代理把 TLS 掐了就再试一次直连。
 
     有些机器装了抓包代理，系统代理能连上但对 api.github.com 的证书
     校验会失败。重试一次直连即可，两次都不通时抛第一次的原因，避免
     把「直连也不通」误报成代理问题。
     """
-    req = _request(url)
+    req = _request(url, accept)
     try:
         return urllib.request.urlopen(req, timeout=timeout)
     except urllib.error.HTTPError:
@@ -123,13 +143,14 @@ def _urlopen(url: str, timeout: float):
             raise first from None
 
 
-def _links_from_assets(assets: Iterable) -> tuple[str, str]:
+def _links_from_assets(assets: Iterable, fallback=None) -> tuple[str, str]:
     """从 API 的 assets 里按固定文件名取两个直链，缺哪个就拼哪个。
 
     纯函数，便于离线自检。Release 上未必两个附件都在（老版本只有 exe，
     某次发版也可能只传了 Setup），所以缺的按固定地址兜底，界面照常给出
     两个入口，点过去能下就下、不能下还有 Release 页面。
     """
+    fallback = fallback or fixed_asset_url
     by_name: dict[str, str] = {}
     for asset in assets or []:
         if not isinstance(asset, dict):
@@ -138,9 +159,9 @@ def _links_from_assets(assets: Iterable) -> tuple[str, str]:
         url = str(asset.get("browser_download_url") or "")
         if name and url:
             by_name[name.lower()] = url
-    portable = by_name.get(PORTABLE_ASSET.lower()) or fixed_asset_url(PORTABLE_ASSET)
+    portable = by_name.get(PORTABLE_ASSET.lower()) or fallback(PORTABLE_ASSET)
     installer = (
-        by_name.get(INSTALLER_ASSET.lower()) or fixed_asset_url(INSTALLER_ASSET)
+        by_name.get(INSTALLER_ASSET.lower()) or fallback(INSTALLER_ASSET)
     )
     return portable, installer
 
@@ -254,14 +275,75 @@ def _fetch_latest_atom(timeout: float) -> ReleaseInfo:
     return _parse_atom(raw)
 
 
+def _fetch_latest_gitee(timeout: float) -> ReleaseInfo:
+    """GitHub 不通时的备用来源：Gitee 的 releases/latest。
+
+    返回的页面与附件地址都指向 Gitee，界面按钮跟着换文案，点下载不再
+    依赖 GitHub。Gitee 匿名接口也有限流，403/429 时如实报错。
+    """
+    try:
+        with _urlopen(
+            GITEE_LATEST_API, timeout, accept="application/json"
+        ) as resp:
+            data = json.load(resp)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            raise UpdateError("Gitee 仓库还没有发布过 Release。") from None
+        if exc.code in (403, 429):
+            raise UpdateError(
+                f"Gitee 接口限流（HTTP {exc.code}），稍后再试。"
+            ) from None
+        raise UpdateError(f"Gitee 返回 HTTP {exc.code}，稍后再试。") from None
+    except (urllib.error.URLError, ssl.SSLError, TimeoutError, OSError) as exc:
+        raise UpdateError(f"连不上 Gitee：{exc}") from None
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise UpdateError(f"Gitee 返回的内容读不懂：{exc}") from None
+
+    if not isinstance(data, dict):
+        raise UpdateError("Gitee 返回的格式不对。")
+    tag = str(data.get("tag_name") or "")
+    if not tag:
+        raise UpdateError("Gitee 返回的内容里没有版本号。")
+
+    portable, installer = _links_from_assets(
+        data.get("assets") or [],
+        fallback=lambda name: gitee_fixed_asset_url(tag, name),
+    )
+    return ReleaseInfo(
+        tag=tag,
+        version=parse_version(tag),
+        title=str(data.get("name") or tag),
+        page_url=str(
+            data.get("html_url")
+            or f"https://gitee.com/{GITEE_REPO}/releases/tag/{tag}"
+        ),
+        notes=str(data.get("body") or ""),
+        published_at=str(data.get("created_at") or ""),
+        portable_url=portable,
+        installer_url=installer,
+        source="gitee",
+        channel="gitee",
+    )
+
+
 def fetch_latest(timeout: float = 10.0) -> ReleaseInfo:
     """读取最新 Release 的元数据。只查询，不下载任何东西。
 
-    API 优先（字段齐全）；一旦失败，自动降级读 releases.atom，保证共享
-    出口 IP 撞上 GitHub 403 时仍能查到版本并拼出下载地址。两条路都不通
-    才报错。
+    GitHub 优先：API（字段齐全）→ Atom（不占 API 配额）；GitHub 两条路
+    都不通时切 Gitee 的 releases/latest 作备用渠道。三个来源都失败才报错。
     """
+    github_error = ""
     try:
         return _fetch_latest_api(timeout)
-    except UpdateError:
+    except UpdateError as exc:
+        github_error = str(exc)
+    try:
         return _fetch_latest_atom(timeout)
+    except UpdateError:
+        pass
+    try:
+        return _fetch_latest_gitee(timeout)
+    except UpdateError as exc:
+        raise UpdateError(
+            f"GitHub 与 Gitee 都没查成：GitHub：{github_error}；Gitee：{exc}"
+        ) from None
