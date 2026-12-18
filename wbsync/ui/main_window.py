@@ -2071,8 +2071,8 @@ class MainWindow(QMainWindow):
         lines.append(checkin_headline(ok, already, attempted))
         if ok:
             # 签到只发放额度，余额数字要等计费接口汇总才会变；本版不再自动
-            # 刷新积分，明确告诉用户去点「刷新积分」，别让余额停在签到前。
-            lines.append("若要查看最新积分余额，请点击「刷新积分」单独刷新。")
+            # 刷新积分，明确告诉用户去点「刷新积分&token」，别让余额停在签到前。
+            lines.append("若要查看最新积分余额，请点击「刷新积分&token」单独刷新。")
         if reward:
             lines.append(f"本次获得 {reward:,.0f} 积分（余额需刷新后才会更新）。")
         if skipped:
@@ -2089,7 +2089,7 @@ class MainWindow(QMainWindow):
                 f"{name}（{error[:40]}）" for name, error in failed[:3]
             ))
         # 重画只为更新行尾签到徽标（读今日日志）；余额快照本版不再随签到刷新，
-        # 要新数字请用户点「刷新积分」，弹窗里已说明。先把页面刷到终态再弹汇总。
+        # 要新数字请用户点「刷新积分&token」，弹窗里已说明。先把页面刷到终态再弹汇总。
         self._refresh(clear_cache=False)
         QMessageBox.information(self, "一键签到", "\n".join(lines))
 
@@ -2104,6 +2104,7 @@ class MainWindow(QMainWindow):
         from .. import accounts as accounts_mod
         from .. import credits
         from .. import credits_refresh
+        from .. import tokenrefresh
 
         # 刷新前的观察值留作对照；首次刷新或失败时没有旧值，就不展示变化
         self._credit_before = {
@@ -2137,12 +2138,12 @@ class MainWindow(QMainWindow):
         names = {u: self._labels.name_of(u) for u in uids}
         if not targets and not uids:
             QMessageBox.information(
-                self, "刷新积分",
+                self, "刷新积分&token",
                 "本机没有可刷新积分的账号。\n"
                 "可用「添加账号 → 官方扫码登录」补一个。",
             )
             return
-        if not self._begin_net_task("刷新积分"):
+        if not self._begin_net_task("刷新积分&token"):
             return
         page = self.accounts_page
         page.btn_refresh_credits.setEnabled(False)
@@ -2162,22 +2163,35 @@ class MainWindow(QMainWindow):
                 results = [credits_refresh.CreditResult(
                     "", "", "error", message=f"{type(exc).__name__}: {exc}"
                 )]
-            self.refresh_credits_finished.emit(results)
+            # 同一个后台任务里接着做 token 按需刷新：只对临近过期的账号续期，
+            # 其余 skipped 不产生网络请求。失败只影响 token 摘要，不推翻积分结果。
+            try:
+                token_results = tokenrefresh.refresh_due(uids)
+            except Exception as exc:  # noqa: BLE001
+                token_results = [tokenrefresh.RefreshResult(
+                    u, "error", f"{type(exc).__name__}: {exc}"
+                ) for u in uids]
+            self.refresh_credits_finished.emit((results, token_results))
 
         try:
             threading.Thread(target=work, daemon=True).start()
         except RuntimeError as exc:  # 线程起不来时不能把界面留在「进行中」
             self._end_net_task()
-            QMessageBox.warning(self, "刷新积分", f"后台任务没能启动：{exc}")
+            QMessageBox.warning(self, "刷新积分&token", f"后台任务没能启动：{exc}")
 
-    def _on_refresh_credits_done(self, results: list) -> None:
+    def _on_refresh_credits_done(self, payload) -> None:
         from .. import credits
 
+        # 后台现在回传 (积分结果, token 结果) 两部分；兼容旧的纯列表载荷
+        if isinstance(payload, tuple) and len(payload) == 2:
+            results, token_results = payload
+        else:
+            results, token_results = payload, []
         self._end_net_task()
         page = self.accounts_page
         page.btn_refresh_credits.setEnabled(True)
-        page.btn_refresh_credits.setText("  刷新积分")
-        page.detail.btn_refresh_credits.setText("↻ 刷新积分")
+        page.btn_refresh_credits.setText("  刷新积分&token")
+        page.detail.btn_refresh_credits.setText("↻ 刷新积分&token")
         try:
             self.refresh_credits_finished.disconnect(self._on_refresh_credits_done)
         except (TypeError, RuntimeError):
@@ -2228,7 +2242,34 @@ class MainWindow(QMainWindow):
                 if len(change_lines) > 6:
                     lines.append(f"…另有 {len(change_lines) - 6} 个账号有变化")
             text = "\n".join(lines)
-        QMessageBox.information(self, "刷新积分", text)
+
+        # token 按需刷新摘要：真正续期/失败的逐条列，未到期跳过只给总数，
+        # 否则批量时几十条「有效期充足」会把积分结果整个冲掉。
+        if token_results:
+            tok_ok = [r for r in token_results if r.status == "success"]
+            tok_bad = [r for r in token_results if r.status not in ("success", "skipped")]
+            tok_skip = [r for r in token_results if r.status == "skipped"]
+            tok_lines = ["", "── Token ──"]
+            name_of = lambda u: self._labels.name_of(u) or (u or "")[:8] or "未知账号"
+            if tok_ok:
+                tok_lines.append(f"已续期 {len(tok_ok)} 个：" + "、".join(
+                    name_of(r.uid) for r in tok_ok[:6]
+                ))
+                if len(tok_ok) > 6:
+                    tok_lines.append(f"…另有 {len(tok_ok) - 6} 个")
+            if tok_bad:
+                tok_lines.append(f"失败 {len(tok_bad)} 个：" + "、".join(
+                    f"{name_of(r.uid)}（{_brief(r.message, 40) or '原因未知'}）"
+                    for r in tok_bad[:3]
+                ))
+                if len(tok_bad) > 3:
+                    tok_lines.append(f"…另有 {len(tok_bad) - 3} 个")
+            if tok_skip:
+                tok_lines.append(f"未到期或凭据不可用，跳过 {len(tok_skip)} 个（未刷新）")
+            if not tok_ok and not tok_bad:
+                tok_lines.append("本轮没有需要续期的账号。")
+            text += "\n" + "\n".join(tok_lines)
+        QMessageBox.information(self, "刷新积分&token", text)
 
     def _run_refresh_token(self, uid: str) -> None:
         """单账号刷新 token：后台执行，结束汇总。"""

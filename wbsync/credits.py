@@ -143,12 +143,12 @@ def expiry_tooltip(credit: Credit | None, limit: int = 7) -> str:
        编一条「N 天后到期」出来。
     """
     if credit is None:
-        return "暂无可用积分数据\n点「刷新积分」可获取（需明文凭据账号）"
+        return "暂无可用积分数据\n点「刷新积分&token」可获取（需明文凭据账号）"
     batches = merge_minutes(credit.upcoming())
     if not batches:
         if credit.batches_at:
             return f"当前没有未来到期的积分批次\n明细观察 {_clock(credit.batches_at)}"
-        return "没有逐批到期明细\n点「刷新积分」可获取（加密信封账号拿不到）"
+        return "没有逐批到期明细\n点「刷新积分&token」可获取（加密信封账号拿不到）"
     lines: list[str] = []
     if len(batches) <= limit:
         lines.append(f"积分到期（共 {len(batches)} 批）")

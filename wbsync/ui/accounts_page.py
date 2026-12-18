@@ -571,12 +571,12 @@ class AccountDetail(QFrame):
 
         action_row = QHBoxLayout()
         action_row.setSpacing(10)
-        self.btn_refresh_credits = QPushButton("↻ 刷新积分")
+        self.btn_refresh_credits = QPushButton("↻ 刷新积分&token")
         self.btn_refresh_credits.setObjectName("AcctPointsBtn")
         self.btn_refresh_credits.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_refresh_credits.setFixedHeight(36)
         self.btn_refresh_credits.setToolTip(
-            "只刷新这个账号的余额与到期明细（需该账号有明文凭据）"
+            "刷新这个账号的余额与到期明细，并在 token 临近过期时顺带续期（需明文凭据）"
         )
         self.btn_refresh_credits.clicked.connect(
             lambda _checked=False: self.refresh_credits_requested.emit(self.uid)
@@ -694,7 +694,7 @@ class AccountDetail(QFrame):
             self.exp_later.setText(
                 "当前没有未来到期的积分批次"
                 if credit.batches_at else
-                "没有逐批到期明细（点「刷新积分」可获取，需明文凭据）"
+                "没有逐批到期明细（点「刷新积分&token」可获取，需明文凭据）"
             )
             self.exp_checked.setText(
                 f"检查时间 {credits.clock_text(credit.batches_at)}" if credit.batches_at else ""
@@ -826,12 +826,12 @@ class AccountsPage(HeadedPage):
         self.btn_checkin.clicked.connect(self.checkin_requested.emit)
         tools.addWidget(self.btn_checkin)
 
-        self.btn_refresh_credits = QPushButton("  刷新积分")
+        self.btn_refresh_credits = QPushButton("  刷新积分&token")
         self.btn_refresh_credits.setObjectName("AcctSecondary")
         self.btn_refresh_credits.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_refresh_credits.setFixedHeight(40)
         self.btn_refresh_credits.setToolTip(
-            "覆盖账号页全部账号：能刷的刷，加密信封账号会列出并说明原因"
+            "覆盖账号页全部账号：刷新积分，并在 token 临近过期时顺带续期；信封账号会列出原因"
         )
         # 工具栏是批量入口：传空串表示「全部账号」
         self.btn_refresh_credits.clicked.connect(

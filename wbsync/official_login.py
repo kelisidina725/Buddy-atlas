@@ -2,7 +2,7 @@
 
 ## 链路（仅在用户主动点击「官方登录」时联网）
 
-    POST https://www.codebuddy.cn/v2/plugin/auth/state?platform=workbuddy
+    POST https://www.workbuddy.cn/v2/plugin/auth/state?platform=workbuddy
          -> {"state": "...", "authUrl": "..."}
     GET  /v2/plugin/auth/token?state=<state>
          -> {"accessToken", "refreshToken", "domain", "expiresAt", ...}
@@ -28,7 +28,7 @@ from typing import Any
 
 from . import vault
 
-BASE = "https://www.codebuddy.cn"
+BASE = "https://www.workbuddy.cn"
 API_PREFIX = "/v2/plugin"
 PLATFORM = "workbuddy"
 LOGIN_WINDOW_SECONDS = 600
@@ -67,7 +67,7 @@ class PollResult:
 
 
 def _direct_opener():
-    """强制直连，避免环境代理把 codebuddy.cn 的 TLS 掐掉。"""
+    """强制直连，避免环境代理把 workbuddy.cn 的 TLS 掐掉。"""
     return urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
