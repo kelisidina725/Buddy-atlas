@@ -792,6 +792,9 @@ class MainWindow(QMainWindow):
         # 切换向导单实例闸门：exec() 是嵌套事件循环，期间到达的第二次触发
         # 若再开一个向导，屏幕上就会叠出两套底栏（2026-11-05 用户截图）
         self._switch_dialog_open = False
+        # 原生扫码登录引导进行中：认证文件 UID 变化由对话框自己轮询采集，
+        # 文件监听不要再叠一个「登录账号已变更」提示框。
+        self._native_login_active = False
         # 关闭窗口先问「退出还是收进托盘」：`_quit_allowed` 只在用户确认退出后置位，
         # 否则 closeEvent 一律拦下来 —— 误点标题栏的 × 不该直接掐断正在跑的导入/签到。
         self._quit_allowed = False
@@ -1486,6 +1489,9 @@ class MainWindow(QMainWindow):
         except (OSError, ValueError):
             pass
         self._update_account_card()
+        if self._native_login_active:
+            # 原生扫码登录引导框正在轮询采集；不要叠一个「登录账号已变更」提示框。
+            return
         self._show_login_notice(new_uid)
 
     def _show_login_notice(self, new_uid: str) -> None:
@@ -1637,6 +1643,14 @@ class MainWindow(QMainWindow):
             # 只有对话框真正关掉才释放闸门；它还在屏幕上时重复触发一律丢弃
             self._switch_dialog_open = False
         if not accepted:
+            return
+        native_uid = dlg.native_login_uid
+        if native_uid:
+            # 用户选择先在客户端原生登录目标账号：由客户端写认证文件与信封快照，
+            # 本工具只负责触发登录页、轮询采集，不写软件签发的明文凭据。
+            # 登录完成后目标账号就是客户端当前登录身份，切换本身已生效，
+            # 不再重开切换向导（此时向导里目标会变成「当前登录」而无从选择）。
+            self._native_login(native_uid)
             return
         target = dlg.target_uid
         if not target:
@@ -1930,74 +1944,171 @@ class MainWindow(QMainWindow):
         if box.clickedButton() is ok:
             self._open_align_dialog()
 
-    def _add_account(self) -> None:
-        """添加账号：先选「官方扫码登录」还是「从其它工具导入」，再走对应流程。"""
-        box = QMessageBox(self)
-        box.setWindowTitle("添加账号")
-        box.setIcon(QMessageBox.Icon.Question)
-        box.setText("怎么把另一个账号加进来")
-        box.setInformativeText(
-            "· 官方扫码登录：会打开官方登录页，登录成功后把明文凭据收进本机凭据库"
-            "（只在点击时联网）；\n"
-            "· 从其它工具导入：只读已装切换工具的本地账号库，不联网。"
-        )
-        btn_login = box.addButton("官方扫码登录", QMessageBox.ButtonRole.AcceptRole)
-        btn_import = box.addButton("从其它工具导入", QMessageBox.ButtonRole.ActionRole)
-        box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
-        box.exec()
-        if box.clickedButton() is btn_login:
-            self._official_login()
-        elif box.clickedButton() is btn_import:
-            self._import_accounts()
-
-    def _import_accounts(self) -> None:
-        """从其它工具的账号库导入凭据（只读对方文件）。"""
-        added = updated = 0
-        skipped: list[str] = []
+    def _client_installed(self) -> bool:
+        """当前作用域是否检测到 WorkBuddy 客户端（认证文件或安装路径）。"""
         try:
-            from .. import vault as vault_mod
+            if authfile_mod.auth_path().is_file():
+                return True
+        except (OSError, ValueError):
+            pass
+        try:
+            return bool(
+                winproc.resolve_client_exe(
+                    remembered=lambda: uistate.load_client_exe()
+                )
+            )
+        except Exception:  # noqa: BLE001 - 检测失败按未安装处理
+            return False
 
-            added, updated, skipped = vault_mod.Vault.load().import_from_buddy_switch()
-        except Exception as exc:  # noqa: BLE001 - 导入失败不该拦住用户看说明
-            skipped = [f"{type(exc).__name__}: {exc}"]
+    def _after_account_import(self, uids) -> None:
+        """凭据库新增 / 更新账号后的公共收尾：取消隐藏 + 刷新账号列表。"""
+        clean = [str(u or "").strip() for u in uids if str(u or "").strip()]
+        if clean:
+            hidden = self._hidden_accounts()
+            changed = False
+            for uid in clean:
+                if uid in hidden:
+                    hidden.discard(uid)
+                    changed = True
+            if changed:
+                uistate.save_hidden_accounts(hidden)
+        self._labels = accounts_mod.AccountLabels.load()
+        if self._inv is None:
+            # 首次盘点还没回来：重盘一次，盘完由 _on_done 统一重建账号列表
+            self._refresh(clear_cache=False)
+            return
+        self._rebuild_accounts()
+        self._update_account_card()
 
-        lines = [
-            "账号由客户端自己的登录状态决定，工具不去碰登录流程：",
-            "· 在 WorkBuddy 里登录过一次的账号，会被自动收进这个列表；",
-            "· 换到另一台电脑时，用同步包或对照工具搬完会话，账号也会跟着出现。",
-            "",
-        ]
-        if added or updated:
-            lines.append(f"已从其它工具的账号库导入：新增 {added} 个，更新 {updated} 个。")
-        else:
-            lines.append("没有从其它工具的账号库读到新账号（没装过或没有该文件都属正常）。")
-        if skipped[:3]:
-            lines.append("跳过：" + "、".join(skipped[:3]))
-        box = QMessageBox(self)
-        box.setWindowTitle("从其它工具导入")
-        box.setIcon(QMessageBox.Icon.Information)
-        box.setText("导入结果")
-        box.setInformativeText("\n".join(lines))
-        box.exec()
-        self._refresh(clear_cache=False)
+    def _add_account(self) -> None:
+        """添加账号：先选方式（官方 OAuth / 从客户端导入 / 导入备份），再进入流程。"""
+        from .add_account_dialog import AddAccountDialog
+
+        dialog = AddAccountDialog(self, client_installed=self._client_installed())
+        if not dialog.exec():
+            return
+        if dialog.choice == AddAccountDialog.oauth:
+            self._official_login()
+        elif dialog.choice == AddAccountDialog.client:
+            self._import_from_client()
+        elif dialog.choice == AddAccountDialog.backup:
+            self._import_account_backup()
 
     def _official_login(self) -> None:
-        """官方扫码登录：浏览器打开官方页面，纯 QWidget 轮询识别后入凭据库。"""
+        """官方 OAuth 登录（主路径）：浏览器授权，轮询取回后写入凭据库。"""
         from .official_login_dialog import OfficialLoginDialog
 
         dialog = OfficialLoginDialog(self)
-        if dialog.start() and dialog.exec() and dialog.credential:
-            uid = str(dialog.credential.get("uid") or "")
-            name = dialog.credential.get("nickname") or uid[:8]
-            # 用户主动重新添加 = 明确要它回到账号页：清掉此前「移出账号页」
-            # 的偏好，否则新收录的账号仍会被名单过滤、一直不显示。
-            if uid:
-                hidden = self._hidden_accounts()
-                if uid in hidden:
-                    hidden.discard(uid)
-                    uistate.save_hidden_accounts(hidden)
-            QMessageBox.information(self, "官方登录", f"已收录 {name}")
+        if not dialog.start():
+            QMessageBox.warning(
+                self,
+                "官方 OAuth 登录",
+                dialog.start_error or "申请官方登录失败，请稍后重试。",
+            )
+            return
+        if not dialog.exec() or not dialog.credential:
+            return
+        uid = str(dialog.credential.get("uid") or "")
+        name = dialog.credential.get("nickname") or uid[:8]
+        self._after_account_import([uid])
+        QMessageBox.information(
+            self,
+            "官方 OAuth 登录",
+            f"已收录账号「{name}」并写入本机凭据库。\n\n"
+            "可在账号页选择该账号后直接切换；若之后提示登录已过期，"
+            "可再用「添加账号 → 官方 OAuth 登录」刷新凭据。",
+        )
+
+    def _import_from_client(self) -> None:
+        """从客户端导入：读取当前正在使用的登录态并写入凭据库。"""
+        from .. import vault as vault_mod
+
+        try:
+            result = vault_mod.Vault.load().import_from_client()
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "从客户端导入", f"读取或写入凭据库失败：{exc}")
+            return
+        if result.status in ("added", "updated", "unchanged"):
+            self._after_account_import([result.uid])
+            QMessageBox.information(self, "从客户端导入", result.message)
+        else:
+            QMessageBox.warning(self, "从客户端导入", result.message)
+
+    def _import_account_backup(self) -> None:
+        """导入备份文件：选择 JSON 备份、预览勾选后写入凭据库。"""
+        from .import_accounts_dialog import ImportAccountsDialog
+
+        dialog = ImportAccountsDialog(self)
+        if not dialog.exec() or dialog.result is None:
+            return
+        result = dialog.result
+        self._after_account_import(result.uids)
+        lines = [
+            f"已导入 {result.total} 个账号（新增 {result.imported}，"
+            f"覆盖 {result.overwritten}）。"
+        ]
+        if result.skipped:
+            lines.append(f"跳过 {result.skipped} 条记录。")
+        for reason in result.reasons[:5]:
+            lines.append(f"· {reason}")
+        if len(result.reasons) > 5:
+            lines.append(f"· …另有 {len(result.reasons) - 5} 条跳过说明")
+        box = QMessageBox(self)
+        box.setWindowTitle("导入账号备份")
+        box.setIcon(
+            QMessageBox.Icon.Warning if result.skipped else QMessageBox.Icon.Information
+        )
+        box.setText("导入完成" if result.total else "没有导入任何账号")
+        box.setInformativeText("\n".join(lines))
+        box.exec()
+
+    def _native_login(self, target_uid: str = "") -> bool:
+        """客户端原生扫码登录引导：触发客户端登录页 → 轮询采集信封快照。
+
+        P1-1 起不再由软件签发长期桌面会话：新账号或没有原生凭据的目标账号，
+        一律让 WorkBuddy 客户端自己走扫码登录，本工具只采集它写出的加密信封
+        快照（source=client）。`target_uid` 非空时按目标账号校验，扫错账号不接收。
+        """
+        from .native_login_dialog import NativeLoginDialog
+
+        self._native_login_active = True
+        try:
+            dialog = NativeLoginDialog(target_uid=target_uid, parent=self)
+            accepted = dialog.exec() == NativeLoginDialog.DialogCode.Accepted
+        finally:
+            self._native_login_active = False
+        cred = dialog.credential
+        if not accepted or cred is None:
+            # 取消时对话框会尽力把原登录态放回去；放不回去必须说出来，
+            # 否则用户下次打开客户端只看到登录页，不知道为什么被登出。
+            note = dialog.abort_note
+            if note:
+                QMessageBox.warning(self, "客户端原生登录", note)
             self._refresh(clear_cache=False)
+            self._refresh_client_state()
+            return False
+        uid = cred.uid
+        if uid:
+            # 刚由客户端原生登录写出的 UID 不再被文件监听当成「外部切换」弹提醒
+            self._auth_watch.expect(uid)
+            # 主动扫码添加 = 明确要它回到账号页：清掉此前「移出账号页」的偏好
+            hidden = self._hidden_accounts()
+            if uid in hidden:
+                hidden.discard(uid)
+                uistate.save_hidden_accounts(hidden)
+        self._labels = accounts_mod.AccountLabels.load()
+        self._update_account_card()
+        name = cred.nickname or self._labels.nickname_of(uid) or uid[:8]
+        QMessageBox.information(
+            self,
+            "客户端原生登录",
+            f"已在 WorkBuddy 客户端完成原生登录：{name}\n"
+            f"客户端当前登录身份已切换为该账号，并已采集加密信封快照"
+            f"（{cred.source_text}，{cred.token_form}）；之后可直接切换回来。",
+        )
+        self._refresh(clear_cache=False)
+        self._refresh_client_state()
+        return True
 
     def _run_checkin(self) -> None:
         """一键签到：后台串行执行，结束汇总，不阻塞界面。"""
@@ -2029,7 +2140,7 @@ class MainWindow(QMainWindow):
                 self,
                 "一键签到",
                 "本机没有可签到的账号。\n"
-                "可用「添加账号 → 官方扫码登录」补一个。",
+                "可用「添加账号 → 在客户端扫码登录」补一个。",
             )
             return
         if not self._begin_net_task("一键签到"):
@@ -2091,7 +2202,9 @@ class MainWindow(QMainWindow):
         # 重画只为更新行尾签到徽标（读今日日志）；余额快照本版不再随签到刷新，
         # 要新数字请用户点「刷新积分&token」，弹窗里已说明。先把页面刷到终态再弹汇总。
         self._refresh(clear_cache=False)
-        QMessageBox.information(self, "一键签到", "\n".join(lines))
+        # 签到没成功里有一类是「凭据不能用了」，那类必须能一键去重登；
+        # 信封账号（软件内不可代签）不算，它只是不能在软件里签而已。
+        self._report_net_result("一键签到", "\n".join(lines), results)
 
     def _run_refresh_credits(self, uid: str = "") -> None:
         """刷新积分：uid 空＝全部账号（工具栏），否则只刷这一个（详情面板）。
@@ -2140,7 +2253,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(
                 self, "刷新积分&token",
                 "本机没有可刷新积分的账号。\n"
-                "可用「添加账号 → 官方扫码登录」补一个。",
+                "可用「添加账号 → 在客户端扫码登录」补一个。",
             )
             return
         if not self._begin_net_task("刷新积分&token"):
@@ -2269,7 +2382,54 @@ class MainWindow(QMainWindow):
             if not tok_ok and not tok_bad:
                 tok_lines.append("本轮没有需要续期的账号。")
             text += "\n" + "\n".join(tok_lines)
-        QMessageBox.information(self, "刷新积分&token", text)
+        self._report_net_result("刷新积分&token", text, results, token_results)
+
+    def _report_net_result(self, title: str, text: str, *groups) -> None:
+        """批量联网任务的收口：全是成功就普通提示，有账号需重登就直接给入口。
+
+        批量场景下「哪个账号要重登」可能不止一个，但认证文件只存当前登录那一个，
+        所以只把当前登录身份自动带进扫码流程，其余让用户回列表里点 —— 与其
+        猜一个账号替他扫，不如说清楚。
+        """
+        from .. import native_login
+
+        def _reason(r) -> str:
+            # 签到结果叫 error、刷新类结果叫 message；两套并存，这里统一读。
+            for field in ("message", "error"):
+                value = getattr(r, field, "") or ""
+                if value:
+                    return value
+            return ""
+
+        failed = [r for g in groups for r in g if getattr(r, "status", "") not in (
+            "success", "skipped", "already", "done",
+        )]
+        need = [r for r in failed if native_login.needs_relogin(_reason(r))]
+        if not need:
+            QMessageBox.information(self, title, text)
+            return
+
+        target = ""
+        for r in need:
+            target = native_login.relogin_target(
+                getattr(r, "uid", "") or "", _reason(r)
+            )
+            if target:
+                break
+
+        box = QMessageBox(self)
+        box.setWindowTitle(title)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setText(text)
+        box.setInformativeText(
+            "其中有账号的登录凭据已经不能用了，只能让 WorkBuddy 客户端重新登录一次；"
+            "登录后本工具会自动采集新的登录凭据并刷新账号页。"
+        )
+        btn_login = box.addButton("去客户端扫码登录…", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("稍后", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() is btn_login:
+            self._native_login(target_uid=target)
 
     def _run_refresh_token(self, uid: str) -> None:
         """单账号刷新 token：后台执行，结束汇总。"""
@@ -2313,7 +2473,37 @@ class MainWindow(QMainWindow):
         elif result.status == "skipped":
             QMessageBox.information(self, "刷新 Token", result.message)
         else:
-            QMessageBox.warning(self, "刷新 Token", result.message or "刷新失败")
+            self._warn_need_relogin(
+                "刷新 Token", result.message or "刷新失败", result.uid
+            )
+
+    def _warn_need_relogin(self, title: str, text: str, uid: str = "") -> None:
+        """失败提示的统一出口：能重登的，直接把「去客户端扫码登录」摆在按钮上。
+
+        此前这类提示只有一个「确定」，用户读完还得自己找入口 —— 而这条路的
+        正解本来就只有一个：在客户端里用这个账号重扫一次。判定依据放在
+        `native_login.needs_relogin`，各处不再自己认关键词。
+        """
+        from .. import native_login
+
+        box = QMessageBox(self)
+        box.setWindowTitle(title)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setText(text)
+        if not native_login.needs_relogin(text):
+            box.addButton("确定", QMessageBox.ButtonRole.AcceptRole)
+            box.exec()
+            return
+
+        box.setInformativeText(
+            "这个账号的登录凭据已经不能用了，只能让 WorkBuddy 客户端重新登录一次；"
+            "登录后本工具会自动采集新的登录凭据。"
+        )
+        btn_login = box.addButton("去客户端扫码登录…", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("稍后", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() is btn_login:
+            self._native_login(target_uid=native_login.relogin_target(uid, text))
 
     # ============================================================ 概览
     def _overview_scope(self) -> tuple[str, str, bool]:

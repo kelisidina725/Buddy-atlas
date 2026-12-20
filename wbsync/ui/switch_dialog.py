@@ -8,9 +8,11 @@
 
 ## 为什么「目标账号」要标凭据状态
 
-能切到哪个账号，取决于本机是否存过那个账号的登录凭据。没存过的账号
-（用户从没在这台机器上登录过）不是灰掉不解释 —— 那样用户会以为程序坏了；
-而是明确写出「需先用该账号登录一次」，并在底部给一条「从其它工具导入」的出口。
+能切到哪个账号，取决于本机是否存过那个账号的可用凭据（明文与加密信封都可写回，
+对齐参考项目）。没存过或凭据已失效（needs_relogin）的账号，不是灰掉不解释 ——
+那样用户会以为程序坏了；而是明确写出「需先在客户端内扫码登录 / 重新登录」，
+并提供「在客户端扫码登录…」的入口（会关闭客户端并打开它的登录页，登录后自动
+采集最新凭据并刷新账号页）。
 
 ## 为什么复制会话是可选、默认勾选
 
@@ -122,6 +124,7 @@ class SwitchAccountDialog(QDialog):
         self._plan_key: tuple[str, str, bool] | None = None
         self._deletion_plan: deletionsync.DeletionPlan | None = None
         self._target_uid = ""
+        self._native_login_uid = ""
         self._persona_available = False
         self._persona_init = False
         self._persona_add: list[str] = []
@@ -145,12 +148,12 @@ class SwitchAccountDialog(QDialog):
         # 定下 _target_uid）—— 否则要在列表里再找一遍自己刚点的那个
         if self._preselect:
             self._preselect_row()
-        # 账号卡入口的语义是「就切到这个账号」：目标已定且凭据就绪时直达第 2 步，
-        # 第 1 步徽标显示为已完成，仍可「上一步」回去改目标；目标没凭据则停在
-        # 第 1 步并预选它，让「为什么不能切」摆在眼前，而不是走进必然失败的下一步。
+        # 账号卡入口的语义是「就切到这个账号」：目标已定且凭据可切换（can_switch）
+        # 时直达第 2 步，第 1 步徽标显示为已完成，仍可「上一步」回去改目标；目标
+        # 没凭据或已失效则停在第 1 步并预选它，让「为什么不能切」摆在眼前。
         start = (
             1
-            if self._target_uid and self._store.get(self._target_uid) is not None
+            if self._target_uid and self._target_credential_ready()
             else 0
         )
         self._goto(start)
@@ -300,10 +303,21 @@ class SwitchAccountDialog(QDialog):
         root.addWidget(self.stack, 1)
 
         foot = QHBoxLayout()
-        self.btn_import = QPushButton("从其它工具导入凭据…")
-        self.btn_import.setToolTip("读取 ~/.buddy-switch/accounts.json（只读，不改动对方文件）")
-        self.btn_import.clicked.connect(self._on_import)
-        foot.addWidget(self.btn_import)
+        self.btn_official_login = QPushButton("官方 OAuth 登录…")
+        self.btn_official_login.setToolTip(
+            "在浏览器打开官方授权页完成登录（主路径，不依赖客户端运行）；"
+            "登录成功后凭据写入本机凭据库并自动选中该账号"
+        )
+        self.btn_official_login.clicked.connect(self._on_official_login)
+        foot.addWidget(self.btn_official_login)
+        self.btn_native_login = QPushButton("在客户端扫码登录…")
+        self.btn_native_login.setToolTip(
+            "切换到所选账号前，先关闭 WorkBuddy 并打开登录页；请在客户端内用该账号扫码登录。\n"
+            "登录后该账号即成为当前登录身份，本工具会自动采集加密信封快照"
+            "（source=client）并刷新账号页；之后可直接切换回来。"
+        )
+        self.btn_native_login.clicked.connect(self._on_native_login)
+        foot.addWidget(self.btn_native_login)
         foot.addStretch(1)
         self.btn_back = QPushButton("上一步")
         self.btn_back.clicked.connect(self._on_back)
@@ -329,7 +343,11 @@ class SwitchAccountDialog(QDialog):
         self.lbl_source.setStyleSheet(f"color:{theme.TEXT_PRIMARY};font-size:13px;")
         v.addWidget(self.lbl_source)
 
-        hint = QLabel("选择一个目标账号。只能切到「本机存有登录凭据」的账号。")
+        hint = QLabel(
+            "选择一个目标账号。只能切到「本机存有可用登录凭据」的账号；"
+            "没有凭据或凭据已失效，就选中它，点左下角「在客户端扫码登录…」。"
+        )
+        hint.setWordWrap(True)
         hint.setStyleSheet(f"color:{theme.TEXT_SECONDARY};font-size:12px;")
         v.addWidget(hint)
 
@@ -373,10 +391,27 @@ class SwitchAccountDialog(QDialog):
                 cell = QTableWidgetItem("未存凭据")
                 cell.setForeground(Qt.GlobalColor.darkYellow)
                 cell.setToolTip("该账号还没在这台机器上登录过，无法切换")
+            elif cred.needs_relogin:
+                cell = QTableWidgetItem("需重新登录")
+                cell.setForeground(Qt.GlobalColor.darkYellow)
+                cell.setToolTip(
+                    f"{cred.source_text}；凭据形态 {cred.token_form}。\n"
+                    f"登录凭据已被服务端拒绝（{cred.needs_relogin_reason or '已失效'}）；"
+                    "请先在客户端内用该账号重新扫码登录一次。"
+                )
+            elif not cred.has_token:
+                cell = QTableWidgetItem("凭据不完整")
+                cell.setForeground(Qt.GlobalColor.darkYellow)
+                cell.setToolTip(
+                    f"{cred.source_text}；凭据形态 {cred.token_form}。\n"
+                    "缺少可用的 accessToken，请先在客户端内用该账号扫码登录一次。"
+                )
             else:
                 cell = QTableWidgetItem(f"就绪 · {cred.expiry_text()}")
                 cell.setForeground(Qt.GlobalColor.darkGreen)
-                cell.setToolTip(f"{cred.source_text}；凭据形态 {cred.token_form}")
+                cell.setToolTip(
+                    f"{cred.source_text}；凭据形态 {cred.token_form}；{cred.expiry_text()}"
+                )
             self.tbl_accounts.setItem(i, 3, cell)
             # 把 uid 挂在第一列，避免另建一份映射表
             self.tbl_accounts.item(i, 0).setData(Qt.ItemDataRole.UserRole, info.uid)
@@ -857,8 +892,8 @@ class SwitchAccountDialog(QDialog):
             self.lbl_title.setText("切换到哪个账号")
             self.lbl_sub.setText(
                 "切换会先关闭 WorkBuddy，登录身份由认证文件决定 —— "
-                "不需要重新扫码，但需要本机存过目标账号的凭据；"
-                "是否自动重启可在下一步选择。"
+                "只使用客户端原生扫码登录采集到的加密信封凭据，不写软件签发的明文；"
+                "没有目标账号的客户端凭据时，可点左下角「在客户端扫码登录…」。"
             )
         elif self._step == 1:
             self.lbl_title.setText(
@@ -874,7 +909,8 @@ class SwitchAccountDialog(QDialog):
         self.btn_next.setObjectName("Danger" if self._step == len(_STEPS) - 1 else "Primary")
         self.btn_next.style().unpolish(self.btn_next)
         self.btn_next.style().polish(self.btn_next)
-        self.btn_import.setVisible(self._step == 0)
+        self.btn_official_login.setVisible(self._step == 0)
+        self.btn_native_login.setVisible(self._step == 0)
         self._sync_next_enabled()
 
         if self._step == 1 and self._target_uid and not self._plan_is_current():
@@ -905,18 +941,46 @@ class SwitchAccountDialog(QDialog):
         cred = self._store.get(self._target_uid)
         if cred is None:
             self.lbl_target_note.setText(
-                "该账号在本机没有登录凭据，无法切换。请先用它登录一次 WorkBuddy"
-                "（本工具会自动采集），或用下方的「从其它工具导入凭据」。"
+                "该账号在本机没有登录凭据，无法直接切换。请点下方「在客户端扫码登录…」，"
+                "关闭客户端后用该账号扫码登录；登录后该账号即成为当前登录身份，"
+                "本工具会自动采集凭据。"
             )
-        elif cred.token_form == "信封":
-            self.lbl_target_note.setText(f"凭据就绪（{cred.source_text}，{cred.expiry_text()}）。")
-            self.lbl_target_note.setStyleSheet(f"color:{theme.PRIMARY_TEXT};font-size:12px;")
-        else:
+            self.lbl_target_note.setStyleSheet(f"color:{theme.WARN};font-size:12px;")
+        elif cred.needs_relogin:
+            detail = f"（{cred.needs_relogin_reason}）" if cred.needs_relogin_reason else ""
             self.lbl_target_note.setText(
-                f"凭据就绪（{cred.source_text}，{cred.expiry_text()}）。"
-                "若客户端提示登录失效，需要重新登录该账号。"
+                f"该账号的登录凭据已被服务端拒绝{detail}，不能直接切换。\n"
+                "请点下方「在客户端扫码登录…」，在 WorkBuddy 客户端内用该账号重新扫码登录；"
+                "登录后会自动采集新凭据。"
             )
-            self.lbl_target_note.setStyleSheet(f"color:{theme.TEXT_SECONDARY};font-size:12px;")
+            self.lbl_target_note.setStyleSheet(f"color:{theme.WARN};font-size:12px;")
+            self._sync_next_enabled()
+            return
+        elif not cred.has_token:
+            self.lbl_target_note.setText(
+                f"该账号凭据缺少可用的 accessToken（{cred.source_text} / {cred.token_form}），"
+                "无法写入认证文件。\n"
+                "请点下方「在客户端扫码登录…」，在 WorkBuddy 客户端内用该账号扫码登录一次；"
+                "登录后会自动采集凭据。"
+            )
+            self.lbl_target_note.setStyleSheet(f"color:{theme.WARN};font-size:12px;")
+            self._sync_next_enabled()
+            return
+        else:
+            # 凭据可写但仍可能已经过期：那句话原来只是陈述「重启后需重新登录」，
+            # 用户看到后不知道下一步该点哪。这里把选择说清楚 —— 要么照常切
+            # （切完重启仍在登录页时会要求重登），要么直接重登一次再切。
+            expired = cred.expiry_text().startswith("登录已过期")
+            note = f"凭据就绪（{cred.source_text}，{cred.token_form}，{cred.expiry_text()}）。"
+            if expired:
+                note += (
+                    "\n凭据已过期但仍可切换；切完重启若停在登录页，"
+                    "请点下方「在客户端扫码登录…」用该账号重扫一次即可。"
+                )
+            self.lbl_target_note.setText(note)
+            self.lbl_target_note.setStyleSheet(
+                f"color:{theme.WARN if expired else theme.PRIMARY_TEXT};font-size:12px;"
+            )
         self._sync_next_enabled()
 
     def _on_copy_toggled(self, _checked: bool) -> None:
@@ -955,31 +1019,74 @@ class SwitchAccountDialog(QDialog):
             self._tree_guard = False
         self._refresh_copy_count()
 
-    def _on_import(self) -> None:
-        added, updated, skipped = self._store.import_from_buddy_switch()
+    def _on_official_login(self) -> None:
+        """官方 OAuth 登录（主路径）：登录成功后写入凭据库并选中该账号。"""
         from PySide6.QtWidgets import QMessageBox
 
-        if not added and not updated:
-            QMessageBox.information(
+        from .official_login_dialog import OfficialLoginDialog
+
+        dialog = OfficialLoginDialog(parent=self, base=self._base)
+        if not dialog.start():
+            QMessageBox.warning(
                 self,
-                "没有可导入的账号",
-                "未找到其它工具的账号库，或里面的账号都已存在。\n\n" + "\n".join(skipped[:5]),
+                "官方 OAuth 登录",
+                dialog.start_error or "申请官方登录失败，请稍后重试。",
             )
             return
+        if not dialog.exec() or not dialog.credential:
+            return
+        uid = str(dialog.credential.get("uid") or "")
+        name = dialog.credential.get("nickname") or uid[:8]
         self._store = vault.Vault.load(self._base)
+        if uid and all(a.uid != uid for a in self._accounts):
+            # 官方 OAuth 登录让这个账号第一次进入凭据库：补进列表并选中，
+            # 用户可直接进入后续切换步骤。
+            self._accounts.append(
+                accounts_mod.AccountInfo(
+                    uid=uid,
+                    name=name,
+                    short=accounts_mod.short_uid(uid),
+                    is_primary=False,
+                )
+            )
         self._fill_accounts()
+        if uid:
+            for i, info in enumerate(self._account_rows):
+                if info.uid == uid:
+                    self.tbl_accounts.selectRow(i)
+                    break
+        self._sync_next_enabled()
         QMessageBox.information(
             self,
-            "导入完成",
-            f"新增 {added} 个账号，更新 {updated} 个。\n现在可以直接切换到它们。",
+            "官方 OAuth 登录",
+            f"已收录账号「{name}」并写入本机凭据库。\n\n"
+            "可在账号页选择该账号后直接切换；若之后提示登录已过期，"
+            "可再用「添加账号 → 官方 OAuth 登录」刷新凭据。",
         )
+
+    def _target_credential_ready(self) -> bool:
+        cred = self._store.get(self._target_uid)
+        return cred is not None and cred.can_switch
+
+    def _on_native_login(self) -> None:
+        """请求主窗口触发客户端原生登录；关闭本向导后由主窗口接管。"""
+        if not self._target_uid:
+            from PySide6.QtWidgets import QMessageBox
+
+            QMessageBox.information(
+                self, "在客户端扫码登录", "请先在列表里选中要登录的目标账号。"
+            )
+            return
+        self._native_login_uid = self._target_uid
+        self.accept()
 
     def _sync_next_enabled(self) -> None:
         if self._step == 0:
-            ok = bool(self._target_uid) and self._store.get(self._target_uid) is not None
+            ok = bool(self._target_uid) and self._target_credential_ready()
             self.btn_next.setEnabled(ok)
             if not self._account_rows:
                 self.btn_next.setEnabled(False)
+            self.btn_native_login.setEnabled(bool(self._target_uid))
         elif self._step == 1:
             ok = True
             if self.chk_copy.isChecked() and self._plan is not None:
@@ -1085,6 +1192,11 @@ class SwitchAccountDialog(QDialog):
     @property
     def target_uid(self) -> str:
         return self._target_uid
+
+    @property
+    def native_login_uid(self) -> str:
+        """用户点了「在客户端扫码登录…」时指定的目标 uid；空串 = 不是该流程。"""
+        return self._native_login_uid
 
     @property
     def do_copy(self) -> bool:

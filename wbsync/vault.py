@@ -13,14 +13,15 @@
                             "account": {...}, "auth": {...},
                             "capturedAt": 1793454248793, "source": "client"}}}
 
-## 凭据从哪来（三条路，按优先级）
+## 凭据从哪来（四种路，按使用频率）
 
-1. **自动采集**：每次启动本工具时读一次认证文件，若 uid 或凭据变了就更新。
-   用户只要用某个账号登录过一次客户端，它就会自己进库 —— 零操作。
-2. **从其它工具导入**：`~/.buddy-switch/accounts.json`（NextAgentX 那个切换工具）
-   里存的是**明文** token，可以直接读进来，让老用户不必重新登录每个账号。
-   只在用户显式点击时执行，且只读不写对方文件。
-3. **从同步包导入**（未实现）：跨机搬凭据。刻意不做 —— 凭据默认不出本机。
+1. **自动采集 / 从客户端导入**：启动、外部切号监听与显式「从客户端导入」读取
+   客户端认证文件（`import_from_client` 会拒收本地即可判死的过期凭据）。
+2. **官方 OAuth 登录**（添加账号主路径，`source=oauth`）：不依赖客户端运行，
+   浏览器完成授权后由 `official_login` 取回明文凭据写入；同 uid 覆盖旧记录。
+3. **导入账号备份文件**：兼容参考项目导出数组、`{accounts:[...]}` 账号库与
+   本工具 vault JSON；同 uid 覆盖并清除 `needs_relogin`，缺 token 的记录跳过。
+4. **旧外部账号库**：`~/.buddy-switch/accounts.json` 的只读兼容导入保留。
 
 ## 不解密、不落明文（除非来源本来就是明文）
 
@@ -41,7 +42,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import authfile, paths
+from . import applog, authfile, paths
 
 VAULT_NAME = "wbsync-vault.json"
 VAULT_VERSION = 1
@@ -55,8 +56,8 @@ SOURCE_OAUTH = "oauth"
 
 _SOURCE_TEXT = {
     SOURCE_CLIENT: "客户端采集",
-    SOURCE_EXTERNAL: "从其它工具导入",
-    SOURCE_OAUTH: "官方扫码登录",
+    SOURCE_EXTERNAL: "账号备份导入",
+    SOURCE_OAUTH: "官方 OAuth 登录",
 }
 
 
@@ -77,8 +78,17 @@ class Credential:
     domain: str = ""
     account: dict = field(default_factory=dict)
     auth: dict = field(default_factory=dict)
+    # 客户端 account-scoped 登录会连同 accounts / allAccounts 一起写入认证文件；
+    # 官方 OAuth 登录也产出同样的账号快照，切回时按它写，避免两边账号列表不一致。
+    accounts: list[dict] = field(default_factory=list)
+    all_accounts: list[dict] = field(default_factory=list)
     captured_at: int = 0
     source: str = SOURCE_CLIENT
+    # 刷新凭据被服务端拒绝（12153 / 401 / 403）时落盘的失效标记：切换前必须
+    # 先在客户端重登；客户端出现更新一代凭据或刷新成功时清除（对齐参考项目）。
+    needs_relogin: bool = False
+    needs_relogin_reason: str = ""
+    refreshed_at: int = 0
 
     @property
     def source_text(self) -> str:
@@ -91,6 +101,25 @@ class Credential:
         if authfile.is_envelope(token):
             return "信封"
         return "明文" if authfile.secret_text(token) else "缺失"
+
+    @property
+    def has_token(self) -> bool:
+        """是否存有可写进认证文件的 accessToken（明文或加密信封都算）。"""
+        return authfile.has_secret(self.auth.get("accessToken"))
+
+    @property
+    def is_native_session(self) -> bool:
+        """是否是客户端登录快照（来源为客户端采集，且带可用 token）。"""
+        return self.source == SOURCE_CLIENT and self.has_token
+
+    @property
+    def can_switch(self) -> bool:
+        """当前凭据能否直接写回认证文件。
+
+        明文与加密信封都可写：客户端字段解码器对字符串原样接收、下次自己重新
+        封装（对齐参考项目）。仅「没有 token」或「已被服务端判定失效」时拒绝。
+        """
+        return self.has_token and not self.needs_relogin
 
     def expires_at(self) -> int:
         value = self.auth.get("expiresAt")
@@ -108,6 +137,50 @@ class Credential:
         if days >= 1:
             return f"登录有效期剩 {days} 天"
         return f"登录有效期剩 {max(1, remain // 3_600_000)} 小时"
+
+
+@dataclass
+class ClientImportResult:
+    """显式「从客户端导入」的结果。"""
+
+    status: str  # added | updated | unchanged | missing | rejected
+    uid: str = ""
+    nickname: str = ""
+    message: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.status in ("added", "updated", "unchanged")
+
+
+@dataclass
+class BackupPreview:
+    """备份文件里一条账号记录的预览（不含 token 明文）。"""
+
+    index: int
+    uid: str = ""
+    nickname: str = ""
+    has_token: bool = False
+    reason: str = ""
+
+    @property
+    def importable(self) -> bool:
+        return self.has_token and not self.reason
+
+
+@dataclass
+class BackupImportResult:
+    """备份导入计数：imported=新增，overwritten=覆盖同 uid，skipped=跳过。"""
+
+    imported: int = 0
+    overwritten: int = 0
+    skipped: int = 0
+    uids: list[str] = field(default_factory=list)
+    reasons: list[str] = field(default_factory=list)
+
+    @property
+    def total(self) -> int:
+        return self.imported + self.overwritten
 
 
 class Vault:
@@ -159,25 +232,12 @@ class Vault:
         return len(self.entries)
 
     # ------------------------------------------------------------ 采集
-    def capture_current(
+    def _credential_from_record(
         self,
+        rec: dict,
         base: str | os.PathLike[str] | None = None,
-        path: Path | None = None,
-        save: bool = True,
-    ) -> tuple[Credential | None, bool]:
-        """采集当前登录账号。返回 (凭据, 是否有变化)。
-
-        ★ 「有变化」的判据是 `account` 与 `auth` **两块内容的 JSON 全等**，
-          不是时间戳：客户端每次启动都会重写认证文件（`lastRefreshTime` 变化），
-          按 mtime 判会把库写成每启动一次更新一次，让「上次采集于」失去意义。
-
-        ★ 例外：库里已有「官方扫码登录」的明文条目、而客户端这次给的是信封时，
-          不覆盖 auth（只合并昵称 / 域名）—— 否则「扫码登一次就能刷新积分」会
-          随下一次启动或下一次切换账号悄悄失效。
-        """
-        rec = authfile.current_record(base, path)
-        if rec is None:
-            return None, False
+    ) -> Credential:
+        """把认证文件解析结果拼成一条凭据（不含合并 / 落盘）。"""
         nickname = rec["nickname"]
         if not nickname:
             # 认证文件里的昵称是加密信封（读不出明文），但客户端把当前账号的
@@ -190,58 +250,186 @@ class Vault:
                     nickname = snap.nickname
             except (OSError, ValueError):
                 pass
-        cred = Credential(
+        return Credential(
             uid=rec["uid"],
             nickname=nickname,
             domain=rec["domain"],
             account=rec["account"],
             auth=rec["auth"],
+            accounts=_dict_list(rec.get("accounts")),
+            all_accounts=_dict_list(rec.get("allAccounts")),
             captured_at=now_ms(),
             source=SOURCE_CLIENT,
         )
+
+    def _merge_capture(self, cred: Credential, save: bool = True) -> tuple[Credential, bool]:
+        """把新采集 / 导入的凭据并入凭据库，返回 (最终条目, 是否有变化)。
+
+        ★ 加密信封不覆盖未过期的健康明文凭据（对齐参考项目 upsert 保护）：
+          客户端写出的 accessToken 是信封，已有条目若持有未过期明文（OAuth 扫码
+          或我方刷新所得），整份换成信封会让签到 / 积分 / 刷新 Token 需要解密的
+          链路退回信封态。命中保护时尝试解锁新信封：确认客户端这份到期更晚才
+          采用它（明文落库，再算一次刷新结果）；解不开或没更新就保留旧明文。
+          已标记 needs_relogin 的旧条目不算健康，允许被新凭据替换。
+        """
         old = self.entries.get(cred.uid)
-        # ★ 别让客户端的信封冲掉「官方扫码登录」留下的明文：信封只有本机这把钥匙
-        #   解得开，签到 / 刷新积分都拿不到；明文反而更通透 —— 客户端接受明文，
-        #   下次它自己重新封装。所以这一条只合并可读的昵称 / 域名，auth 块保持不动。
-        #   不合并昵称也不行：扫码时拿到的昵称可能比客户端快照里的更准。
-        if (
-            old is not None
-            and old.source == SOURCE_OAUTH
-            and old.token_form == "明文"
-            and authfile.is_envelope(cred.auth.get("accessToken"))
-        ):
-            touched = False
-            if cred.nickname and cred.nickname != old.nickname:
-                old.nickname = cred.nickname
-                touched = True
-            if cred.domain and not old.domain:
-                old.domain = cred.domain
-                touched = True
-            if touched and save:
-                try:
-                    self.save()
-                except OSError:
-                    pass
-            return old, False
+        if old is not None and authfile.is_envelope(cred.auth.get("accessToken")):
+            if _has_unexpired_plain_token(old.auth) and not old.needs_relogin:
+                # 已有未过期明文：尝试解锁客户端新信封，到期更晚才接管
+                unlocked, _err = unlock_credential(cred)
+                if unlocked.token_form != "明文" or not _newer_than(unlocked, old):
+                    nickname_changed = bool(cred.nickname) and old.nickname != cred.nickname
+                    if nickname_changed:
+                        old.nickname = cred.nickname
+                        if save:
+                            try:
+                                self.save()
+                            except OSError:
+                                pass
+                    return old, nickname_changed
+                cred = unlocked
+            else:
+                # 没有可保护的明文：直接把信封快照入库（真正要用时再解锁）
+                pass
 
         changed = (
             old is None
             or not _same_blocks(old, cred)
-            # 昵称从「读不出」变成「读到了」也算变化 —— 否则第一次采集时空昵称
-            # 会一直留在库里，界面永远只能显示编号
             or (bool(cred.nickname) and old.nickname != cred.nickname)
+            or (old.source != cred.source)
+            or (old.needs_relogin != cred.needs_relogin)
+            or (old.needs_relogin_reason != cred.needs_relogin_reason)
         )
         if changed:
             # 昵称优先取新的；新的一侧为空（信封态读不出）就保留旧的可读值
             if not cred.nickname and old is not None:
                 cred.nickname = old.nickname
+            if old is not None and _has_unexpired_plain_token(old.auth) and cred.token_form == "明文":
+                cred.source = SOURCE_CLIENT
             self.entries[cred.uid] = cred
             if save:
                 try:
                     self.save()
                 except OSError:
                     pass  # 落盘失败不影响本次切换，只是下次要重新采集
+        elif old is not None:
+            return old, False
         return cred, changed
+
+    def capture_current(
+        self,
+        base: str | os.PathLike[str] | None = None,
+        path: Path | None = None,
+        save: bool = True,
+    ) -> tuple[Credential | None, bool]:
+        """采集当前登录账号。返回 (凭据, 是否有变化)。
+
+        ★ 「有变化」的判据是 `account` 与 `auth` **两块内容的 JSON 全等**，
+          不是时间戳：客户端每次启动都会重写认证文件（`lastRefreshTime` 变化），
+          按 mtime 判会把库写成每启动一次更新一次，让「上次采集于」失去意义。
+        """
+        rec = authfile.current_record(base, path)
+        if rec is None:
+            return None, False
+        return self._merge_capture(self._credential_from_record(rec, base), save=save)
+
+    # ------------------------------------------------------------ 从客户端显式导入
+    def import_from_client(
+        self,
+        base: str | os.PathLike[str] | None = None,
+        save: bool = True,
+    ) -> ClientImportResult:
+        """读取客户端当前正在使用的登录态并收进凭据库（不关闭客户端）。
+
+        与参考项目 `import_local_for` 对齐：本地即可判死的过期凭据拒收并提示
+        重登；可用的才合并入库。已存在的条目按 `_merge_capture` 的保护规则更新。
+        """
+        rec = authfile.current_record(base)
+        if rec is None:
+            return ClientImportResult(
+                status="missing",
+                message="未读取到本地 WorkBuddy 登录信息。请先在客户端登录该账号后再导入。",
+            )
+        cred = self._credential_from_record(rec, base)
+        if not cred.uid:
+            return ClientImportResult(
+                status="missing",
+                message="本地认证文件里没有可用的账号信息，请先在客户端登录后再导入。",
+            )
+        name = cred.nickname or cred.uid[:8]
+        reason = _locally_invalid_reason(cred)
+        if reason:
+            return ClientImportResult(
+                status="rejected",
+                uid=cred.uid,
+                nickname=cred.nickname,
+                message=(
+                    f"识别到客户端账号「{name}」，但登录状态已失效（{reason}）—— "
+                    "未写入凭据库。请先在客户端重新登录后再导入。"
+                ),
+            )
+        existed = cred.uid in self.entries
+        merged, changed = self._merge_capture(cred, save=save)
+        if not existed:
+            return ClientImportResult(
+                status="added",
+                uid=merged.uid,
+                nickname=merged.nickname,
+                message=f"已从客户端导入账号「{name}」，并写入本机凭据库。",
+            )
+        if changed:
+            return ClientImportResult(
+                status="updated",
+                uid=merged.uid,
+                nickname=merged.nickname,
+                message=f"已更新账号「{name}」的客户端登录凭据。",
+            )
+        return ClientImportResult(
+            status="unchanged",
+            uid=merged.uid,
+            nickname=merged.nickname,
+            message=f"账号「{name}」已在凭据库中，当前登录态与库内一致，无需更新。",
+        )
+
+    # ------------------------------------------------------------ 备份文件导入
+    def import_account_backup(
+        self,
+        text: str,
+        indexes: list[int] | set[int] | tuple[int, ...] | None = None,
+        save: bool = True,
+    ) -> BackupImportResult:
+        """导入账号备份 JSON。`indexes=None` 表示导入全部可识别记录。
+
+        兼容三类格式：参考项目导出的 JSON 数组、`{accounts:[...]}` 账号库、
+        以及本工具 vault 的 `{accounts:{uid: {...}}}`。同 uid 覆盖并清除
+        needs_relogin（对齐参考项目账号级导入的 Overwrite 语义）。
+        """
+        items = _collect_backup_entries(text)
+        wanted = set(indexes) if indexes is not None else None
+        result = BackupImportResult()
+        for index, cred, reason, uid, name in items:
+            if wanted is not None and index not in wanted:
+                continue
+            if cred is None:
+                result.skipped += 1
+                label = name or uid or f"第 {index + 1} 项"
+                result.reasons.append(f"{label} 跳过：{reason or '不可导入'}")
+                continue
+            old = self.entries.get(cred.uid)
+            if old is not None:
+                result.overwritten += 1
+            else:
+                result.imported += 1
+            cred.needs_relogin = False
+            cred.needs_relogin_reason = ""
+            cred.refreshed_at = 0
+            if not cred.captured_at:
+                cred.captured_at = now_ms()
+            self.entries[cred.uid] = cred
+            result.uids.append(cred.uid)
+        if save and result.uids:
+            self.save()
+        return result
 
     # ------------------------------------------------------------ 导入
     def import_from_buddy_switch(
@@ -296,7 +484,186 @@ class Vault:
         return added, updated, skipped
 
 
+# ---------------------------------------------------------------- 凭据有效性 / 备份解析
+
+
+def _locally_invalid_reason(cred: Credential) -> str:
+    """本地即可判死的过期原因（对齐参考项目 imported_credential_invalid_reason）。
+
+    1. accessToken 已过期且没有 refreshToken -> 失效；
+    2. accessToken 已过期且 refreshExpiresAt 也已过期 -> 失效；
+    3. 其余（含 expiresAt 缺失 / 刷新令牌是加密信封无法读明文）-> 不判失效。
+    """
+    expires = cred.expires_at()
+    if expires <= 0 or expires > now_ms():
+        return ""
+    refresh = cred.auth.get("refreshToken") if isinstance(cred.auth, dict) else None
+    has_refresh = (isinstance(refresh, str) and bool(refresh.strip())) or authfile.is_envelope(refresh)
+    if not has_refresh:
+        return "访问令牌已过期，且没有可用的刷新令牌"
+    refresh_expires = cred.auth.get("refreshExpiresAt")
+    if isinstance(refresh_expires, (int, float)) and not isinstance(refresh_expires, bool):
+        if refresh_expires > 0 and refresh_expires <= now_ms():
+            return "访问令牌与刷新令牌均已过期"
+    return ""
+
+
+def _collect_backup_entries(text: str) -> list[tuple[int, Credential | None, str, str, str]]:
+    """解析备份文本，返回 (序号, 凭据或 None, 失败原因, uid, 显示名)。
+
+    支持：
+      - JSON 数组（参考项目导出 backup / buddy-switch 账号库行）
+      - ``{"accounts": [...]}``
+      - ``{"accounts": {"<uid>": {...}}}``（本工具 vault / accounts.json）
+      - 单份 ``{account, auth}`` 认证文档
+    结构非法（不是 JSON / 顶层不是支持的类型 / 数组元素不是对象）抛 ValueError。
+    """
+    trimmed = (text or "").strip()
+    if not trimmed:
+        raise ValueError("备份文件内容为空")
+    try:
+        doc = json.loads(trimmed)
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise ValueError(f"备份文件不是合法的 JSON：{exc}") from exc
+
+    rows: list[tuple[str, dict]] = []
+    if isinstance(doc, list):
+        for idx, item in enumerate(doc):
+            if not isinstance(item, dict):
+                raise ValueError(f"备份文件第 {idx + 1} 项不是合法的账号对象")
+            rows.append(("", item))
+    elif isinstance(doc, dict) and isinstance(doc.get("accounts"), list):
+        for idx, item in enumerate(doc["accounts"]):
+            if not isinstance(item, dict):
+                raise ValueError(f"备份文件 accounts 第 {idx + 1} 项不是合法的账号对象")
+            rows.append(("", item))
+    elif isinstance(doc, dict) and isinstance(doc.get("accounts"), dict):
+        for key, node in doc["accounts"].items():
+            if not isinstance(node, dict):
+                rows.append((str(key), {}))
+                continue
+            rows.append((str(key), node))
+    elif (
+        isinstance(doc, dict)
+        and isinstance(doc.get("account"), dict)
+        and isinstance(doc.get("auth"), dict)
+    ):
+        rows.append(("", doc))
+    else:
+        raise ValueError(
+            "不是账号备份：应为 JSON 数组、{accounts: [...]}，"
+            "或本工具 {accounts: {uid: {...}}} 结构"
+        )
+
+    out: list[tuple[int, Credential | None, str, str, str]] = []
+    for idx, (hint_uid, row) in enumerate(rows):
+        if not row:
+            out.append((idx, None, "记录结构不完整", hint_uid, hint_uid))
+            continue
+        raw_uid = str(row.get("uid") or row.get("id") or hint_uid or "").strip()
+        cred: Credential | None = None
+        if isinstance(row.get("account"), dict) and isinstance(row.get("auth"), dict):
+            cred = _parse_entry(hint_uid, row)
+        else:
+            cred = _from_external(row)
+        uid = (cred.uid if cred is not None else raw_uid) or ""
+        nickname = ""
+        if cred is not None:
+            nickname = cred.nickname or str((cred.account or {}).get("nickname") or "")
+        else:
+            account = row.get("account")
+            if isinstance(account, dict):
+                nickname = str(account.get("nickname") or "")
+            profile = row.get("profile_raw")
+            if not nickname and isinstance(profile, dict):
+                nickname = str(profile.get("nickname") or "")
+            if not nickname:
+                nickname = str(row.get("nickname") or "")
+        if cred is None:
+            reason = "缺少 uid" if not raw_uid else "缺少可用的 accessToken"
+            out.append((idx, None, reason, uid, nickname or uid))
+            continue
+        if not cred.uid or not authfile.has_secret(cred.auth.get("accessToken")):
+            out.append((idx, None, "缺少可用的 accessToken", uid, nickname or uid))
+            continue
+        out.append((idx, cred, "", cred.uid, nickname or cred.uid[:8]))
+    return out
+
+
+def preview_account_backup(text: str) -> list[BackupPreview]:
+    """解析备份并生成 UI 预览（不写凭据库、不含 token 明文）。"""
+    previews: list[BackupPreview] = []
+    for index, cred, reason, uid, name in _collect_backup_entries(text):
+        previews.append(
+            BackupPreview(
+                index=index,
+                uid=uid,
+                nickname=name or uid[:8],
+                has_token=cred is not None,
+                reason=reason,
+            )
+        )
+    return previews
+
+
 # ---------------------------------------------------------------- 解析辅助
+
+
+def _has_unexpired_plain_token(auth: dict) -> bool:
+    """该 auth 是否持有未过期的明文 accessToken（缺 expiresAt 按有效处理）。"""
+    token = auth.get("accessToken") if isinstance(auth, dict) else None
+    if not isinstance(token, str) or not token.strip():
+        return False
+    expires = auth.get("expiresAt")
+    if isinstance(expires, bool) or not isinstance(expires, (int, float)):
+        return True
+    return expires > now_ms()
+
+
+def _newer_than(candidate: Credential, existing: Credential) -> bool:
+    """候选凭据到期时间是否严格晚于现有条目（留 1 秒容差）。"""
+    cand_exp = candidate.expires_at()
+    old_exp = existing.expires_at()
+    if cand_exp <= 0:
+        return False
+    return cand_exp > old_exp + 1000
+
+
+def unlock_credential(cred: Credential) -> tuple[Credential, str]:
+    """把凭据里的加密信封字段解成明文副本；失败返回原凭据与原因。
+
+    只解锁 `auth` 的 accessToken / refreshToken 与 `account.nickname`；
+    解码失败（无客户端、keyId 不符、认证失败）不抛异常，原样返回。
+    """
+    from . import atreast
+
+    auth, error = atreast.unlock_auth(cred.auth)
+    if error:
+        return cred, error
+    account, _acc_error = atreast.unlock_account(cred.account)
+    if auth == cred.auth and account == cred.account:
+        return cred, ""
+    nickname = cred.nickname
+    acc_nick = account.get("nickname") if isinstance(account, dict) else None
+    if isinstance(acc_nick, str) and acc_nick.strip():
+        nickname = acc_nick.strip()
+    return (
+        Credential(
+            uid=cred.uid,
+            nickname=nickname,
+            domain=cred.domain,
+            account=account,
+            auth=auth,
+            accounts=list(cred.accounts),
+            all_accounts=list(cred.all_accounts),
+            captured_at=cred.captured_at,
+            source=cred.source,
+            needs_relogin=cred.needs_relogin,
+            needs_relogin_reason=cred.needs_relogin_reason,
+            refreshed_at=cred.refreshed_at,
+        ),
+        "",
+    )
 
 
 def _same_blocks(a: Credential, b: Credential) -> bool:
@@ -306,6 +673,12 @@ def _same_blocks(a: Credential, b: Credential) -> bool:
         )
     except (TypeError, ValueError):
         return False
+
+
+def _dict_list(value) -> list[dict]:
+    if not isinstance(value, list):
+        return []
+    return [dict(item) for item in value if isinstance(item, dict)]
 
 
 def _parse_entry(uid: str, node) -> Credential | None:
@@ -319,19 +692,25 @@ def _parse_entry(uid: str, node) -> Credential | None:
     if not real_uid:
         return None
     at = node.get("capturedAt")
+    refreshed = node.get("refreshedAt")
     return Credential(
         uid=real_uid,
         nickname=str(node.get("nickname") or ""),
         domain=str(node.get("domain") or ""),
         account=account,
         auth=auth,
+        accounts=_dict_list(node.get("accounts")),
+        all_accounts=_dict_list(node.get("allAccounts")),
         captured_at=int(at) if isinstance(at, (int, float)) else 0,
         source=str(node.get("source") or SOURCE_CLIENT),
+        needs_relogin=bool(node.get("needs_relogin")),
+        needs_relogin_reason=str(node.get("needs_relogin_reason") or ""),
+        refreshed_at=int(refreshed) if isinstance(refreshed, (int, float)) else 0,
     )
 
 
 def _entry_json(c: Credential) -> dict:
-    return {
+    out = {
         "uid": c.uid,
         "nickname": c.nickname,
         "domain": c.domain,
@@ -340,6 +719,17 @@ def _entry_json(c: Credential) -> dict:
         "capturedAt": c.captured_at,
         "source": c.source,
     }
+    if c.accounts:
+        out["accounts"] = c.accounts
+    if c.all_accounts:
+        out["allAccounts"] = c.all_accounts
+    if c.needs_relogin:
+        out["needs_relogin"] = True
+        if c.needs_relogin_reason:
+            out["needs_relogin_reason"] = c.needs_relogin_reason
+    if c.refreshed_at:
+        out["refreshedAt"] = c.refreshed_at
+    return out
 
 
 def _from_external(row: dict) -> Credential | None:

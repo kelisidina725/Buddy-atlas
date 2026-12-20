@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import sys
 import traceback
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from wbsync import __version__
@@ -179,6 +180,34 @@ def _run_selftest() -> int:
         from wbsync import vault as _vault
 
         lines.append(_authfile.selftest_line())
+        # 认证文档组装探针：单账号快照 + 默认字段补齐 + 过期时间重算。
+        # 纯内存，不碰真实认证文件（切号写文件的形态正确性是硬要求）。
+        _doc_probe = _authfile.build_document(
+            {
+                "uid": "probe-uid",
+                "nickname": "探针",
+                "domain": "www.workbuddy.cn",
+                "account": {"uid": "probe-uid", "nickname": "探针"},
+                "auth": {"accessToken": "at", "refreshToken": "rt", "expiresAt": 4102444800000},
+            }
+        )
+        if (
+            _doc_probe["account"].get("lastLogin") is not True
+            or _doc_probe["account"].get("type") != "personal"
+            or len(_doc_probe.get("accounts") or []) != 1
+            or _doc_probe["accounts"][0].get("uid") != "probe-uid"
+            or _doc_probe.get("allAccounts") != _doc_probe.get("accounts")
+            or _doc_probe["auth"].get("accessToken") != "at"
+            or _doc_probe["auth"].get("refreshToken") != "rt"
+            or "scope" not in _doc_probe["auth"]
+            or "sessionState" not in _doc_probe["auth"]
+            or _doc_probe["auth"].get("lastRefreshTime", 0) <= 0
+        ):
+            raise RuntimeError(f"认证文档组装探针异常：{_doc_probe}")
+        # AES-256-GCM 信封解密自检（NIST 向量，不启动客户端）
+        from wbsync import atreast as _atreast
+
+        lines.append(_atreast.selftest_line())
         lines.append(_vault.selftest_line())
         lines.append(_copysession.selftest_line())
         # 云端映射库修复：只读自检，报出旧版并发写库留下的损坏并在界面给出入口
@@ -188,6 +217,56 @@ def _run_selftest() -> int:
         lines.append(_deletionsync.selftest_line())
         lines.append(_memorymerge.selftest_line())
         lines.append(_switch.selftest_line())
+
+        # 原生扫码登录与本地采集：产物的后台模块清单
+        from wbsync import native_login as _native_login
+
+        lines.append(_native_login.selftest_line())
+
+        # 原生登录的离线探针：只碰临时目录，不读真实认证文件、不启动客户端。
+        # 守两条底线 —— ①明文凭据不会被当成可采集的信封快照；
+        # ②取消引导时登录态能恢复到「触发前那个路径」（认证文件清走后
+        #   auth_path 会回退到 CodeBuddy 旧目录，恢复写错地方等于没恢复）。
+        import json as _json_nl
+        import tempfile as _tempfile_nl
+
+        _env_nl = {"$wbEncrypted": 1, "envelope": "QUJD"}
+        with _tempfile_nl.TemporaryDirectory() as _tmp_nl:
+            _home_nl = Path(_tmp_nl)
+            _ap_nl = _home_nl / ".workbuddy" / "auth" / "workbuddy-desktop.info"
+            _ap_nl.parent.mkdir(parents=True, exist_ok=True)
+            _ap_nl.write_text(
+                _json_nl.dumps({"account": {"uid": "selftest-uid"},
+                                "auth": {"accessToken": _env_nl}}),
+                encoding="utf-8",
+            )
+            _st_ok, _cred_nl = _native_login.capture_ready(_home_nl)
+            if _st_ok != "ok" or _cred_nl is None or not _cred_nl.is_native_session:
+                raise RuntimeError(f"原生登录采集探针异常：status={_st_ok}")
+            _before_nl = _ap_nl.read_bytes()
+            _out_nl = _native_login.trigger_native_login(
+                _home_nl,
+                close_client=lambda: type(
+                    "O", (), {"ok": True, "exe_path": "", "message": ""}
+                )(),
+                launch_client=lambda _e: True,
+            )
+            if not _out_nl.ok or not _out_nl.cleared_auth or _out_nl.auth_path is None:
+                raise RuntimeError(f"原生登录触发探针异常：{_out_nl.message}")
+            _restored_nl, _why_nl = _native_login.restore_auth_after_cancel(
+                _out_nl, _home_nl
+            )
+            if not _restored_nl or not _ap_nl.is_file() or _ap_nl.read_bytes() != _before_nl:
+                raise RuntimeError(f"取消后恢复登录态失败：{_why_nl or '内容不一致'}")
+            _ap_nl.write_text(
+                _json_nl.dumps({"account": {"uid": "selftest-uid"},
+                                "auth": {"accessToken": "plain-rt"}}),
+                encoding="utf-8",
+            )
+            _st_plain, _ = _native_login.capture_ready(_home_nl)
+            if _st_plain != "plaintext":
+                raise RuntimeError(f"明文凭据被误判为信封快照：status={_st_plain}")
+        lines.append("native_login: 信封采集 / 取消后恢复原路径 就绪（临时目录探针）")
 
         # 官方登录与一键签到：产物级自检要能证明这两个后台模块被打进 exe
         from wbsync import checkin as _checkin
@@ -199,6 +278,231 @@ def _run_selftest() -> int:
         lines.append(_checkin.selftest_line())
         lines.append(_credits_refresh.selftest_line())
         lines.append(_tokenrefresh.selftest_line())
+
+        # 新「添加账号」交互守卫：必须有官方 OAuth 登录（主路径）、从客户端导入、
+        # 导入备份文件三种方式；OAuth 不再是实验性入口。打包后源码不在磁盘上，
+        # 只能检查类上的方法与方式常量，并配离线临时目录探针验证凭据入库逻辑。
+        if getattr(_official_login, "EXPERIMENTAL", False):
+            raise RuntimeError(
+                "official_login 仍标记为实验性链路：主路径定位要求移除实验性标记"
+            )
+        from wbsync.ui import add_account_dialog as _aa_probe
+        from wbsync.ui import import_accounts_dialog as _ia_probe
+        from wbsync.ui import main_window as _mw_probe
+        from wbsync.ui import switch_dialog as _sd_probe
+
+        _aa_cls = getattr(_aa_probe, "AddAccountDialog", None)
+        _ways = (
+            getattr(_aa_cls, "oauth", None),
+            getattr(_aa_cls, "client", None),
+            getattr(_aa_cls, "backup", None),
+        )
+        if _ways != ("oauth", "client", "backup"):
+            raise RuntimeError(f"添加账号三种方式未就绪：{_ways}")
+        _mw_cls = getattr(_mw_probe, "MainWindow", object())
+        _missing_mw = [
+            name
+            for name in (
+                "_add_account",
+                "_official_login",
+                "_import_from_client",
+                "_import_account_backup",
+            )
+            if not hasattr(_mw_cls, name)
+        ]
+        if _missing_mw:
+            raise RuntimeError(f"主窗口添加账号入口不完整：{_missing_mw}")
+        _sd_cls = getattr(_sd_probe, "SwitchAccountDialog", object())
+        if not hasattr(_sd_cls, "_on_official_login"):
+            raise RuntimeError("切换向导缺少官方 OAuth 登录入口")
+        if not hasattr(getattr(_ia_probe, "ImportAccountsDialog", object()), "load_text"):
+            raise RuntimeError("导入账号备份对话框未就绪")
+
+        # 离线探针：备份解析 / 导入（参考项目数组、vault 字典格式）与从客户端导入。
+        # 仅使用临时目录，不触碰真实凭据库。
+        import json as _json_aa
+        import tempfile as _tempfile_aa
+        import time as _time_aa
+
+        _now_aa = int(_time_aa.time() * 1000)
+        with _tempfile_aa.TemporaryDirectory() as _tmp_aa:
+            _home_aa = Path(_tmp_aa)
+            from wbsync import vault as _vault_probe
+
+            _backup_arr = _json_aa.dumps(
+                [
+                    {
+                        "id": "b1",
+                        "uid": "bak-uid-1",
+                        "nickname": "备份号",
+                        "access_token": "AT-BAK",
+                        "refresh_token": "RT-BAK",
+                        "expiresAt": _now_aa + 86400000,
+                        "refreshExpiresAt": _now_aa + 864000000,
+                        "profile_raw": {"uid": "bak-uid-1", "nickname": "备份号"},
+                    },
+                    {"id": "b2", "uid": "bak-uid-2", "nickname": "无令牌"},
+                ]
+            )
+            _previews = _vault_probe.preview_account_backup(_backup_arr)
+            if (
+                len(_previews) != 2
+                or not _previews[0].importable
+                or _previews[1].importable
+            ):
+                raise RuntimeError(f"备份预览探针异常：{_previews}")
+            _store_aa = _vault_probe.Vault(path=_home_aa / "v1.json", entries={})
+            _res_aa = _store_aa.import_account_backup(_backup_arr)
+            if (
+                _res_aa.imported != 1
+                or _res_aa.skipped != 1
+                or _store_aa.get("bak-uid-1") is None
+            ):
+                raise RuntimeError(f"参考项目备份导入探针异常：{_res_aa}")
+            # 同 uid 覆盖并清除 needs_relogin
+            _old_aa = _store_aa.get("bak-uid-1")
+            _old_aa.needs_relogin = True
+            _old_aa.needs_relogin_reason = "code=12153"
+            _vault_bak = _json_aa.dumps(
+                {
+                    "version": 1,
+                    "accounts": {
+                        "bak-uid-1": {
+                            "uid": "bak-uid-1",
+                            "nickname": "新备份",
+                            "account": {"uid": "bak-uid-1"},
+                            "auth": {
+                                "accessToken": "AT-NEW",
+                                "refreshToken": "RT-NEW",
+                                "expiresAt": _now_aa + 172800000,
+                            },
+                            "source": "oauth",
+                        }
+                    },
+                }
+            )
+            _res2_aa = _store_aa.import_account_backup(_vault_bak, indexes=[0])
+            _got_aa = _store_aa.get("bak-uid-1")
+            if (
+                _res2_aa.overwritten != 1
+                or _got_aa is None
+                or _got_aa.auth.get("accessToken") != "AT-NEW"
+                or _got_aa.needs_relogin
+            ):
+                raise RuntimeError(f"vault 备份覆盖探针异常：{_res2_aa} / {_got_aa}")
+
+            # 从客户端导入：临时认证文件可入库；已过期且无 refresh 的拒收
+            _cfg_aa = _home_aa / ".workbuddy"
+            _cfg_aa.mkdir(parents=True, exist_ok=True)
+            (_cfg_aa / "last-launch.json").write_text(
+                _json_aa.dumps({"version": "5.13.2"}), encoding="utf-8"
+            )
+            _ap_aa = _cfg_aa / "auth" / "workbuddy-desktop.info"
+            _ap_aa.parent.mkdir(parents=True, exist_ok=True)
+            _ap_aa.write_text(
+                _json_aa.dumps(
+                    {
+                        "account": {"uid": "cli-uid-1", "nickname": "客户端号"},
+                        "auth": {
+                            "accessToken": "AT-CLI",
+                            "refreshToken": "RT-CLI",
+                            "expiresAt": _now_aa + 3600000,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            _store2_aa = _vault_probe.Vault(path=_home_aa / "v2.json", entries={})
+            _cres_aa = _store2_aa.import_from_client(base=_home_aa)
+            if _cres_aa.status != "added" or _store2_aa.get("cli-uid-1") is None:
+                raise RuntimeError(f"从客户端导入探针异常：{_cres_aa}")
+            _ap_aa.write_text(
+                _json_aa.dumps(
+                    {
+                        "account": {"uid": "cli-uid-2", "nickname": "过期号"},
+                        "auth": {
+                            "accessToken": "AT-OLD",
+                            "expiresAt": _now_aa - 1000,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            _cres2_aa = _store2_aa.import_from_client(base=_home_aa)
+            if _cres2_aa.status != "rejected" or _store2_aa.get("cli-uid-2") is not None:
+                raise RuntimeError(f"过期凭据未被拒收：{_cres2_aa}")
+        lines.append(
+            "add_account: 三种方式就绪（官方 OAuth 登录 / 从客户端导入 / 导入备份文件）"
+        )
+
+        # 失败提示的重登判定：必须「该重登的认出、不该重登的放过」。
+        # 认漏了 → 用户拿着已失效的凭据反复刷新；认多了 → 网络抖动也让人白扫一次码。
+        _must_relogin = (
+            _tokenrefresh.AUTH_REJECTED_HINT,
+            _tokenrefresh.STALE_HINT,
+            _tokenrefresh.NO_RT_HINT,
+            "凭据不完整（缺少 access token），需在 WorkBuddy 客户端内重新登录",
+            "登录已过期，重启后需重新登录",
+        )
+        for _text_nl in _must_relogin:
+            if not _native_login.needs_relogin(_text_nl):
+                raise RuntimeError(f"需重登的文案没被识别：{_text_nl[:24]}")
+        _never_relogin = (
+            _checkin.ENVELOPE_HINT,
+            _tokenrefresh.ENVELOPE_HINT,
+            "读取超时：The read operation timed out",
+            "请求处理中，请勿重复操作",
+            "",
+        )
+        for _text_nl in _never_relogin:
+            if _native_login.needs_relogin(_text_nl):
+                raise RuntimeError(f"非凭据失效被误判成需重登：{_text_nl[:24]}")
+        lines.append("native_login: 重登判定就绪（凭据失效识别 / 网络失败不误判）")
+
+        # 客户端日志探针（吊销 / 刷新被拒）：用临时目录造假日志验证判定，
+        # 不读真实客户端日志、不回传任何日志原文。三条底线 ——
+        # ①窗口内的吊销查得到；②窗口外（历史）的吊销不许算到这一次；
+        # ③没有日志目录时一律「未发现」，绝不凭空断言被吊销。
+        from wbsync import logwatch as _logwatch
+
+        _now_lw = datetime.now(timezone.utc)
+        with _tempfile_nl.TemporaryDirectory() as _tmp_lw:
+            _lw_root = Path(_tmp_lw) / ".workbuddy" / "logs"
+            _lw_day = _lw_root / _now_lw.astimezone().date().isoformat()
+            _lw_day.mkdir(parents=True, exist_ok=True)
+            _inner_lw = (_now_lw - timedelta(seconds=3)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+            _old_lw = (_now_lw - timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+            (_lw_day / "edge-sync.log").write_text(
+                f"[{_old_lw}] [pid=1] [BACKEND_EVENT_IGNORED] type=auth.session.revoked\n"
+                f"[{_inner_lw}] [pid=2] [BACKEND_EVENT_IGNORED] type=auth.session.revoked\n",
+                encoding="utf-8",
+            )
+            _hit_lw = _logwatch.find_revocation(
+                _now_lw - timedelta(seconds=10), Path(_tmp_lw)
+            )
+            _miss_lw = _logwatch.find_revocation(
+                _now_lw - timedelta(seconds=1), Path(_tmp_lw)
+            )
+            if _hit_lw is None or _miss_lw is not None:
+                raise RuntimeError(
+                    f"吊销探针时间窗口判定异常：hit={_hit_lw} miss={_miss_lw}"
+                )
+            if not _logwatch.revocation_note(
+                _now_lw - timedelta(seconds=10), Path(_tmp_lw)
+            ):
+                raise RuntimeError("吊销探针没产出说明文案")
+            (_lw_root / "network-failover.jsonl").write_text(
+                '{"ts":"%s","operation":"login.session.refresh","httpStatus":401}\n'
+                % (_now_lw - timedelta(seconds=2)).strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+                encoding="utf-8",
+            )
+            if not _logwatch.refresh_rejected(
+                _now_lw - timedelta(seconds=10), Path(_tmp_lw)
+            ):
+                raise RuntimeError("刷新被拒（401）没被识别")
+        if _logwatch.revocation_note(_now_lw, Path(_tmp_lw)):
+            raise RuntimeError("日志目录已删却仍报出吊销证据")
+        lines.append("logwatch: 吊销/刷新被拒判定就绪（窗口内命中、历史不误报）")
 
         # 单实例陈旧判定：产物级要证明版本比较与旧实例识别被打进 exe。
         # 用注入的假标记/假进程，只读判定、不真终止任何进程。
@@ -622,7 +926,9 @@ def _run_selftest() -> int:
             _pick_uid = _others[0].uid
             sw = _SwitchDlg(win._accounts, win._labels, _login,
                             parent=win, preselect_uid=_pick_uid)
-            _cred_ok = sw._store.get(_pick_uid) is not None
+            # 明文与加密信封都可切换（对齐参考项目）；只有失效 / 缺 token 停在第一步。
+            _cred = sw._store.get(_pick_uid)
+            _cred_ok = _cred is not None and _cred.can_switch
             _expect_step = 1 if _cred_ok else 0
             _direct_ok = sw.target_uid == _pick_uid and sw._step == _expect_step
             # 计划复用探针（2026-12-06 反馈）：只有凭据就绪才会进第 2 步、才有计划。

@@ -12,6 +12,9 @@
 客户端启动时读它、用它 —— 身份就是这么定的，不需要任何网络交互。
 
 所以本模块干的事很朴素：**换掉那个文件里的两段 JSON**。剩下的活都是保险。
+凭据来源不限明文或加密信封：客户端字段解码器对明文原样接收、下次自己重新
+封装，与参考项目 `write_account_to_auth_file` 一致；`lastRefreshTime` /
+`expiresIn` 与默认字段按参考实现重算补齐，并清掉客户端登出标记。
 
 ## 顺序即语义（每一步失败意味着什么）
 
@@ -50,6 +53,7 @@ from __future__ import annotations
 import os
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import (
@@ -60,6 +64,7 @@ from . import (
     config_items,
     copysession,
     deletionsync,
+    logwatch,
     memorymerge,
     uistate,
     vault,
@@ -219,6 +224,9 @@ class SwitchReport:
     # None = 未校验（未重启 / 未启动）；True = 跟随；False = 未跟随
     identity_followed: bool | None = None
     observed_uid: str = ""
+    # 客户端日志里查到了服务端吊销 / 刷新被拒的证据。
+    # True 时「未跟随」的原因就不是写入错误，也不能靠重试解决 —— 必须重登。
+    revoked: bool = False
     copy_report: copysession.CopyReport | None = None
     deletion_report: deletionsync.DeletionReport | None = None
     persona_report: PersonaReport | None = None
@@ -231,7 +239,14 @@ class SwitchReport:
         if not self.ok:
             return self.error or "切换未完成"
         if self.identity_followed is False:
-            parts = [f"登录身份已写入「{self.target_name}」，但客户端未跟随"]
+            if self.revoked:
+                # 说清是服务端吊销：用户照做的是「重登一次」，不是「再切一次」。
+                parts = [
+                    f"登录身份已写入「{self.target_name}」，"
+                    "但该会话被服务端吊销，客户端已退回原账号"
+                ]
+            else:
+                parts = [f"登录身份已写入「{self.target_name}」，但客户端未跟随"]
         else:
             parts = [f"已切换到「{self.target_name}」"]
         if self.copy_report is not None and self.copy_report.copied:
@@ -245,6 +260,28 @@ class SwitchReport:
         if not self.restarted:
             parts.append("请手动启动 WorkBuddy")
         return "，".join(parts)
+
+
+def credential_block_reason(cred: vault.Credential) -> str:
+    """目标凭据不能写回认证文件时的统一说明（计划与执行层共用）。
+
+    对齐参考项目：明文与加密信封都可写回；只有「没有 access token」或
+    「刷新已被服务端拒绝（needs_relogin）」才拦，并给出可直接照做的重登指引。
+    """
+    if cred.needs_relogin:
+        detail = f"（{cred.needs_relogin_reason}）" if cred.needs_relogin_reason else ""
+        return (
+            f"目标账号「{cred.nickname or cred.uid[:8]}」的登录凭据已被服务端拒绝{detail}，"
+            "自动刷新无法恢复。\n"
+            "请先在 WorkBuddy 客户端内用该账号重新扫码登录一次"
+            "（可点切换向导里的「在客户端扫码登录…」），登录后会自动采集新凭据。"
+        )
+    return (
+        f"目标账号的凭据缺少可用的 accessToken（来源：{cred.source_text}，"
+        f"凭据形态：{cred.token_form}），无法写入认证文件。\n"
+        "请先在 WorkBuddy 客户端内用该账号扫码登录一次"
+        "（可点切换向导里的「在客户端扫码登录…」），登录后会自动采集凭据。"
+    )
 
 
 def plan_switch(
@@ -294,9 +331,12 @@ def plan_switch(
     if plan.credential is None:
         plan.block_reason = (
             "本机没有该账号的登录凭据，无法切换。\n"
-            "请先用该账号登录一次 WorkBuddy（本工具会自动采集），"
-            "或从「其它工具的账号库」导入。"
+            "请先在 WorkBuddy 客户端内用该账号扫码登录一次（本工具会自动采集凭据），"
+            "或点「添加账号 → 在客户端扫码登录」；登录完成后该账号即成为当前登录身份。"
         )
+        return plan
+    if not plan.credential.can_switch:
+        plan.block_reason = credential_block_reason(plan.credential)
         return plan
 
     if copy_cids or copy_all:
@@ -401,9 +441,15 @@ def execute_switch(
     except OSError as exc:
         report.warnings.append(f"当前账号凭据采集失败（不影响本次切换）：{exc}")
 
-    cred = plan.credential or store.get(plan.target_uid)
+    # capture_current 可能刚把客户端最新凭据合并进目标条目（例如客户端当前
+    # 登录的就是目标账号，或刚刷新过）：重新取一次，别用计划阶段的旧快照。
+    cred = store.get(plan.target_uid) or plan.credential
     if cred is None:
         report.error = "目标账号凭据已丢失，请重新采集后再试"
+        return report
+    if not cred.can_switch:
+        # 执行层兜底：失效标记 / 缺 token 的凭据不写认证文件。
+        report.error = credential_block_reason(cred)
         return report
 
     # ---- 2. 备份认证文件（唯一能退回原状的凭据）
@@ -488,10 +534,16 @@ def execute_switch(
 
         # ---- 8. 写认证文件
         say("写入登录身份…")
-        existing = authfile.read_root(base)
-        doc = authfile.build_document(
-            {"uid": cred.uid, "account": cred.account, "auth": cred.auth}, existing
-        )
+        # 单账号快照：account / auth 按参考实现补齐默认字段、重算有效期；
+        # accounts / allAccounts 只放目标账号；明文与加密信封都原样写回。
+        record: dict = {
+            "uid": cred.uid,
+            "nickname": cred.nickname,
+            "domain": cred.domain,
+            "account": cred.account,
+            "auth": cred.auth,
+        }
+        doc = authfile.build_document(record)
         try:
             authfile.write_document(doc, path=authfile.auth_path(base), expect_uid=cred.uid)
         except authfile.AuthWriteError as exc:
@@ -529,25 +581,48 @@ def execute_switch(
     # 认证文件写成功不等于切换成功 —— 实测客户端重启后会用自己缓存的会话
     # 把身份写回原账号（快照晚于认证文件）。只读回看，绝不改文件。
     if report.ok and plan.restart and report.restarted:
+        # 判定起点要早于重启：吊销可能发生在写入之前那一瞬（客户端启动即刷新）。
+        since_revoked = datetime.now(timezone.utc) - timedelta(seconds=5)
         observed = _verify_followed(base, plan.target_uid, timeout=8.0)
         report.observed_uid = observed
         if observed is None:
             # 客户端迟迟没回写快照 —— 无法自动确认，如实说明，不谎报成功
             report.identity_followed = None
-            report.warnings.append(
-                "认证文件已写好，但客户端尚未回写登录快照，无法自动确认它是否已经跟随。"
-                "请打开客户端后在右上角核对当前账号；若不是「" + plan.target_name + "」，"
-                "完全退出后重新打开一次。"
-            )
+            note = logwatch.revocation_note(since_revoked, base)
+            report.revoked = bool(note)
+            if note:
+                # 有日志证据时把话说准：是服务端吊销，不是「客户端没跟上」。
+                report.warnings.append(note + "请重新在客户端里用目标账号扫码登录一次。")
+            else:
+                report.warnings.append(
+                    "认证文件已写好，但客户端尚未回写登录快照，无法自动确认它是否已经跟随。"
+                    "请打开客户端后在右上角核对当前账号；若不是「" + plan.target_name + "」，"
+                    "完全退出后重新打开一次。"
+                )
         else:
             report.identity_followed = observed == plan.target_uid
             if not report.identity_followed:
-                report.warnings.append(
-                    "客户端重启后的登录身份仍是「"
-                    + _label_of(observed, base)
-                    + "」，未跟随本次切换：认证文件已写好，但被客户端自己的会话缓存覆盖。"
-                    "请完全退出客户端后重新打开；若仍是原账号，需在该账号下重新登录一次。"
-                )
+                note = logwatch.revocation_note(since_revoked, base)
+                report.revoked = bool(note)
+                if note:
+                    # 最容易被误诊的一类：写入正确、客户端也读了，但会话被服务端
+                    # 吊销后客户端退回上一个可用身份。笼统说「被缓存覆盖」会把
+                    # 用户引向反复切换，而正解只有一次：去客户端重新扫码登录。
+                    report.warnings.append(
+                        note
+                        + "客户端因此退回「"
+                        + _label_of(observed, base)
+                        + "」。请在 WorkBuddy 客户端里用「"
+                        + plan.target_name
+                        + "」重新扫码登录一次，不要再重复切换。"
+                    )
+                else:
+                    report.warnings.append(
+                        "客户端重启后的登录身份仍是「"
+                        + _label_of(observed, base)
+                        + "」，未跟随本次切换：认证文件已写好，但被客户端自己的会话缓存覆盖。"
+                        "请完全退出客户端后重新打开；若仍是原账号，需在该账号下重新登录一次。"
+                    )
     return report
 
 
@@ -606,7 +681,19 @@ def _rollback(report: SwitchReport, base) -> None:
 def selftest_line(base: str | Path | None = None) -> str:
     store = vault.Vault.load(base)
     if not store:
-        return "switch: 无已存凭据（需先用各账号登录一次客户端）"
+        return "switch: 无已存凭据（需先在客户端内为各账号扫码登录一次）"
     current = authfile.current_uid(base)
     others = [u for u in store.uids() if u != current]
-    return f"switch: 接口就绪, 可切换目标 {len(others)} 个, 当前 {current[:8] or '未知'}"
+    ready = [
+        u for u in others
+        if store.get(u) is not None and store.get(u).can_switch
+    ]
+    blocked = [
+        u for u in others
+        if store.get(u) is not None and store.get(u).needs_relogin
+    ]
+    return (
+        f"switch: 接口就绪, 可切换目标 {len(ready)} 个"
+        + (f"（需重新登录 {len(blocked)} 个）" if blocked else "")
+        + f", 当前 {current[:8] or '未知'}"
+    )

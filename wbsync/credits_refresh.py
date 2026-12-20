@@ -55,7 +55,10 @@ USER_AGENT = (
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36"
 )
 SNAPSHOT_NAME = credits.LOCAL_SNAPSHOT_FILE  # 快照落点见 credits.local_snapshot_path
-ENVELOPE_HINT = "凭据是 WorkBuddy 加密信封，无法刷新积分；请用「添加账号 → 官方扫码登录」登一次该账号"
+ENVELOPE_HINT = (
+    "凭据是 WorkBuddy 加密信封且软件内无法解锁（需要本机已安装 WorkBuddy 客户端）；"
+    "请直接在 WorkBuddy 客户端内确认登录（失效时重新扫码）"
+)
 
 # ---- 节流参数（与 checkin 同一套口径：账号之间 250ms、忙时等 2 秒重试一次）
 BUSY_HINT = "请勿重复操作"
@@ -374,19 +377,20 @@ def fetch_batches(
 
 
 def load_targets() -> list[tuple[str, str, str, str]]:
-    """(uid, nickname, token, domain)：vault 的 oauth 明文 + buddy-switch 明文。"""
+    """(uid, nickname, token, domain)：vault 全部来源（按需解锁信封）+ buddy-switch 明文。"""
     out: list[tuple[str, str, str, str]] = []
     seen: set[str] = set()
     store = vault.Vault.load()
     for uid, cred in store.entries.items():
-        if cred.source != vault.SOURCE_OAUTH:
+        if not uid or uid in seen or cred.needs_relogin:
             continue
-        token = _text(cred.auth.get("accessToken"))
-        if authfile.is_envelope(cred.auth.get("accessToken")):
+        unlocked, _err = vault.unlock_credential(cred)
+        token = _text(unlocked.auth.get("accessToken"))
+        if authfile.is_envelope(unlocked.auth.get("accessToken")):
             continue
-        if uid and token and uid not in seen:
+        if token:
             seen.add(uid)
-            out.append((uid, cred.nickname, token, cred.domain))
+            out.append((uid, unlocked.nickname, token, unlocked.domain))
     rows = credits._load_json(Path.home() / ".buddy-switch" / "accounts.json")
     if isinstance(rows, list):
         for row in rows:
@@ -470,11 +474,13 @@ def uncovered(
         cred = creds.get(uid)
         name = (cred.nickname if cred is not None else "") or label_of.get(uid, "")
         if cred is None:
-            message = "本机没有该账号的凭据，需「添加账号 → 官方扫码登录」一次"
+            message = "本机没有该账号的凭据，需在 WorkBuddy 客户端内登录该账号一次（本工具会自动采集）"
+        elif cred.needs_relogin:
+            message = "登录凭据已失效，需在 WorkBuddy 客户端内重新扫码登录"
         elif cred.token_form == "信封":
             message = ENVELOPE_HINT
         else:
-            message = "凭据不完整（缺少 access token），需重新官方登录"
+            message = "凭据不完整（缺少 access token），需在 WorkBuddy 客户端内重新登录"
         out.append(CreditResult(uid, name, "skipped", message=message))
     return out
 
@@ -542,4 +548,4 @@ def save_snapshot(results: list[CreditResult], base: str | Path | None = None) -
 
 
 def selftest_line() -> str:
-    return "credits_refresh: 刷新积分模块就绪（信封短路，只写本项目快照）"
+    return "credits_refresh: 刷新积分模块就绪（按需解锁信封 / 失效凭据跳过，只写本项目快照）"

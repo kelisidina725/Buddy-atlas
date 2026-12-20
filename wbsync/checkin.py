@@ -10,9 +10,11 @@
 
 ## 凭据边界
 
-信封 token 在发请求前短路，绝不发空 Bearer。签到源只读两类：
+信封 token 先用 `atreast` 解锁成明文（对齐参考项目 at_rest.rs），解不开才短路，
+绝不发空 Bearer。签到源只读两类：
 
-1. vault 里 `source="oauth"` 的明文凭据（本次官方登录新增）；
+1. vault 里全部账号凭据（客户端采集的信封 / 官方登录 / 外部导入，按需解锁；
+   已标记 `needs_relogin` 的跳过）；
 2. `~/.buddy-switch/accounts.json` 的明文 token（只读，不改第三方文件）。
 
 ## 结果
@@ -43,7 +45,10 @@ USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36"
 )
-ENVELOPE_HINT = "凭据是加密信封态，无法代签；请用「添加账号 → 官方扫码登录」登一次该账号"
+ENVELOPE_HINT = (
+    "凭据是加密信封态且软件内无法解锁（需要本机已安装 WorkBuddy 客户端）；"
+    "请直接在 WorkBuddy 客户端内确认登录（失效时重新扫码）"
+)
 LOG_NAME = "wbsync-checkin-log.json"
 LOG_KEEP_DAYS = 30
 LOG_MAX = 500
@@ -142,18 +147,19 @@ def load_targets(
     store_dir: str | Path | None = None,
     cred_vault: vault.Vault | None = None,
 ) -> list[Target]:
-    """汇总可用明文凭据，按 uid 去重（OAuth 优先，其次 buddy-switch）。"""
+    """汇总可用明文凭据，按 uid 去重（vault 全部来源优先，其次 buddy-switch）。"""
     out: list[Target] = []
     seen: set[str] = set()
 
     v = cred_vault if cred_vault is not None else vault.Vault.load()
     for uid, cred in v.entries.items():
-        if cred.source != vault.SOURCE_OAUTH:
+        if not uid or uid in seen or cred.needs_relogin:
             continue
-        token = _text(cred.auth.get("accessToken"))
-        if uid and token and uid not in seen:
+        unlocked, _err = vault.unlock_credential(cred)
+        token = _text(unlocked.auth.get("accessToken"))
+        if token:
             seen.add(uid)
-            out.append(Target(uid, cred.nickname, token, cred.domain, "oauth"))
+            out.append(Target(uid, unlocked.nickname, token, unlocked.domain, unlocked.source))
 
     store = (
         Path(store_dir) if store_dir is not None
@@ -305,11 +311,13 @@ def uncovered(
         cred = creds.get(uid)
         name = (cred.nickname if cred is not None else "") or label_of.get(uid, "")
         if cred is None:
-            reason = "本机没有该账号的凭据，需「添加账号 → 官方扫码登录」一次"
+            reason = "本机没有该账号的凭据，需在 WorkBuddy 客户端内登录该账号一次（本工具会自动采集）"
+        elif cred.needs_relogin:
+            reason = "登录凭据已失效，需在 WorkBuddy 客户端内重新扫码登录"
         elif cred.token_form == "信封":
             reason = ENVELOPE_HINT
         else:
-            reason = "凭据不完整（缺少 access token），需重新官方登录"
+            reason = "凭据不完整（缺少 access token），需在 WorkBuddy 客户端内重新登录"
         out.append(Result(uid, name, "skipped", reason))
     return out
 
@@ -461,4 +469,4 @@ def today_status(base: str | Path | None = None) -> dict[str, DayStatus]:
 
 
 def selftest_line() -> str:
-    return "checkin: 一键签到模块就绪（信封凭据前置短路，不写第三方日志）"
+    return "checkin: 一键签到模块就绪（按需解锁信封 / 失效凭据跳过，不写第三方日志）"

@@ -165,9 +165,13 @@ a = Analysis(
         # 检查更新的入口是 main_window._open_update_dialog 里的延迟导入，
         # 静态分析未必追得到；把这条链路和标准库 HTTPS 依赖显式钉住。
         "wbsync.updater", "wbsync.ui.update_dialog",
-        "wbsync.official_login", "wbsync.checkin",
-        "wbsync.tokenrefresh", "wbsync.credits_refresh",
-        "wbsync.ui.official_login_dialog",
+        # 添加账号三种方式：官方 OAuth 登录（主路径）/ 从客户端导入 / 导入备份文件。
+        "wbsync.official_login", "wbsync.ui.official_login_dialog",
+        "wbsync.ui.add_account_dialog", "wbsync.ui.import_accounts_dialog",
+        "wbsync.checkin",
+        "wbsync.native_login", "wbsync.tokenrefresh", "wbsync.credits_refresh",
+        "wbsync.logwatch", "wbsync.atreast",
+        "wbsync.ui.native_login_dialog",
         "urllib.request", "http.client", "ssl", "email", "email.parser",
     ],
     hookspath=[],

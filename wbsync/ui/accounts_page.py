@@ -50,7 +50,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .. import accounts as accounts_mod, checkin as checkin_mod, credits
+from .. import accounts as accounts_mod, checkin as checkin_mod, credits, vault
 from . import icons
 from .format import human_ago
 from .page_base import HeadedPage
@@ -61,6 +61,7 @@ from .theme import (
     TEXT_MUTED,
     TEXT_SECONDARY,
     TEXT_TERTIARY,
+    WARN,
     account_avatar_qss,
 )
 
@@ -301,8 +302,9 @@ class AccountRow(QFrame):
 
         self.btn_switch.setToolTip(
             "客户端此刻已登录这个账号" if login else
-            f"把客户端登录身份切到「{label}」：备份认证文件 → 关闭客户端 → "
-            "改写登录凭据 → 按需启动（是否自动重启可在切换时选择）"
+            f"把客户端登录身份切到「{label}」：使用本机凭据库里该账号的登录凭据；"
+            "若本机没有该快照，会先引导在 WorkBuddy 客户端内扫码登录一次。"
+            "切换时备份认证文件 → 关闭客户端 → 写入身份 → 按需启动"
         )
 
         # hover 只留「编号 / 会话数 / 最近使用」：积分到期明细已在右侧详情里
@@ -426,6 +428,8 @@ class AccountDetail(QFrame):
         super().__init__(parent)
         self.uid = ""
         self._login = False
+        # 凭据状态标注要读这条账号的凭据；构造期还没有，先占位（渲染时也不再兜底猜）
+        self._cred = None
         self.setObjectName("AcctDetail")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
@@ -437,7 +441,7 @@ class AccountDetail(QFrame):
         outer.setSpacing(14)
 
         # ---- 空态：没选中任何账号时只显示这一句
-        self.lbl_empty = QLabel("还没有识别到账号\n可以用右上角「添加账号」收一个")
+        self.lbl_empty = QLabel("还没有识别到账号\n可以点右上角「添加账号」用官方 OAuth 登录或导入")
         self.lbl_empty.setObjectName("AcctEmpty")
         self.lbl_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_empty.setVisible(False)
@@ -499,6 +503,15 @@ class AccountDetail(QFrame):
         points.addWidget(self.total, 0, Qt.AlignmentFlag.AlignRight)
         head.addLayout(points, 0)
         v.addLayout(head)
+
+        # 凭据状态标注：只在「这条凭据可能很快失效 / 已经不能直接用」时才出现。
+        # 官方登录签发的那类凭据（明文 oauth）实测会在数十秒内被服务端吊销，
+        # 用户却以为软件切换成功了 —— 不说清楚，他会反复切、反复失败。
+        self.cred_note = QLabel("")
+        self.cred_note.setObjectName("AcctCredNote")
+        self.cred_note.setWordWrap(True)
+        self.cred_note.setVisible(False)
+        v.addWidget(self.cred_note)
 
         # ---- 到期明细：占满详情整宽（积分已上移到身份行右侧）
         exp_box = QVBoxLayout()
@@ -576,7 +589,8 @@ class AccountDetail(QFrame):
         self.btn_refresh_credits.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_refresh_credits.setFixedHeight(36)
         self.btn_refresh_credits.setToolTip(
-            "刷新这个账号的余额与到期明细，并在 token 临近过期时顺带续期（需明文凭据）"
+            "刷新这个账号的余额与到期明细，并在 token 临近过期时顺带续期"
+            "（凭据库内全部账号；信封会先尝试解锁，已失效的跳过）"
         )
         self.btn_refresh_credits.clicked.connect(
             lambda _checked=False: self.refresh_credits_requested.emit(self.uid)
@@ -588,7 +602,8 @@ class AccountDetail(QFrame):
         self.btn_refresh_token.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_refresh_token.setFixedHeight(36)
         self.btn_refresh_token.setToolTip(
-            "用 refresh token 向官方续期登录态；仅对官方登录添加的账号可用"
+            "用 refresh token 向官方续期登录态；信封会先尝试解锁，若客户端已更新则直接回捕，"
+            "不误用可能与客户端分叉的旧凭据"
         )
         self.btn_refresh_token.clicked.connect(
             lambda _checked=False: self.refresh_token_requested.emit(self.uid)
@@ -625,6 +640,7 @@ class AccountDetail(QFrame):
         session_count: int | None = None,
         unscanned: bool = False,
         change: float | None = None,
+        cred=None,
     ) -> None:
         if info is None:
             self.uid = ""
@@ -634,6 +650,7 @@ class AccountDetail(QFrame):
             return
         self.uid = info.uid
         self._login = bool(login)
+        self._cred = cred
         self.body.setVisible(True)
         self.actions.setVisible(True)
         self.lbl_empty.setVisible(False)
@@ -671,6 +688,7 @@ class AccountDetail(QFrame):
         value = credit.value_text if credit else "—"
         self.total.setText(f"{value}{_delta_html(change, small=True)}")
         self._render_expiry(credit)
+        self._render_cred_note(info.uid)
 
         # 设计稿：当前账号不占整行禁用大按钮，直接不显示（容器仍占住同样的高度，
         # 否则明细区高度、进而宽度会随「看的是谁」变化）
@@ -680,6 +698,50 @@ class AccountDetail(QFrame):
         # 当前登录账号也可移出：回收站可逆、不删数据，移出后由详情兜底退到
         # 列表第一行，不会出现空白详情（见 _render_detail）
         self.btn_remove.setEnabled(True)
+
+    def _render_cred_note(self, uid: str) -> None:
+        """凭据状态标注：只在「这条凭据有风险 / 已失效」时出现，正常不占版面。
+
+        官方 OAuth 登录是主路径，其明文凭据不显示风险标注：与客户端采集的
+        加密信封同样可直接写回认证文件。仅在以下情况解释原因与下一步：
+          1. `needs_relogin`：刷新被服务端拒绝，需重新 OAuth 登录或在客户端重登；
+          2. 已过期：仍可切换，但重启后多半要重新登录；
+          3. 账号备份导入的凭据：不是当前客户端登录态，被拒时刷新即可。
+        客户端快照与官方 OAuth 凭据且未过期时不显示任何东西。
+        """
+        cred = getattr(self, "_cred", None)
+        text, color = "", ""
+        if cred is not None:
+            source = getattr(cred, "source", "") or ""
+            expired = str(getattr(cred, "expiry_text", lambda: "")()).startswith("登录已过期")
+            if getattr(cred, "needs_relogin", False):
+                detail = getattr(cred, "needs_relogin_reason", "") or "已失效"
+                text = (
+                    f"登录凭据已被服务端拒绝（{detail}），不能直接切换；"
+                    "请在「添加账号」里用官方 OAuth 登录刷新该账号，"
+                    "或在 WorkBuddy 客户端重新登录后再从客户端导入。"
+                )
+                color = WARN
+            elif expired:
+                text = (
+                    "凭据已过期：仍可切换，但重启后多半要重新登录；"
+                    "可在「添加账号」里用官方 OAuth 登录刷新。"
+                )
+                color = WARN
+            elif source == "buddy-switch":
+                text = (
+                    "这是从账号备份导入的凭据，不是当前客户端登录态；"
+                    "可直接写回认证文件切换，若客户端拒绝该会话，"
+                    "请用官方 OAuth 登录刷新该账号。"
+                )
+                color = WARN
+        if not text:
+            self.cred_note.setVisible(False)
+            self.cred_note.setText("")
+            return
+        self.cred_note.setText(text)
+        self.cred_note.setStyleSheet(f"color:{color};font-size:12px;")
+        self.cred_note.setVisible(True)
 
     def _render_expiry(self, credit: "credits.Credit | None") -> None:
         _clear_layout(self.exp_list)
@@ -694,7 +756,7 @@ class AccountDetail(QFrame):
             self.exp_later.setText(
                 "当前没有未来到期的积分批次"
                 if credit.batches_at else
-                "没有逐批到期明细（点「刷新积分&token」可获取，需明文凭据）"
+                "没有逐批到期明细（点「刷新积分&token」可获取）"
             )
             self.exp_checked.setText(
                 f"检查时间 {credits.clock_text(credit.batches_at)}" if credit.batches_at else ""
@@ -760,6 +822,8 @@ class AccountsPage(HeadedPage):
         self._credit_changes: dict[str, float] = {}
         # uid -> 今日签到状态（只读本机日志；缺项即「未查询」）
         self._checkin_states: dict[str, checkin_mod.DayStatus] = {}
+        # uid -> 凭据（整页只读一次凭据库；详情据此标注「这条凭据靠不靠得住」）
+        self._creds: dict[str, vault.Credential] = {}
         self._login_uid = ""
         self._view_uid = ""
         self._share = False
@@ -845,7 +909,8 @@ class AccountsPage(HeadedPage):
         self.btn_add.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_add.setFixedHeight(40)
         self.btn_add.setToolTip(
-            "把另一个账号收进来：官方扫码登录，或从其它工具的账号库导入"
+            "添加账号：官方 OAuth 登录（推荐，不依赖客户端运行）、"
+            "从客户端导入当前登录态，或导入账号备份文件"
         )
         self.btn_add.clicked.connect(self.add_requested.emit)
         tools.addWidget(self.btn_add)
@@ -888,7 +953,7 @@ class AccountsPage(HeadedPage):
         lp.setContentsMargins(10, 8, 10, 8)
         lp.setSpacing(0)
 
-        self.lbl_empty = QLabel("还没有识别到账号\n可以用右上角「添加账号」收一个")
+        self.lbl_empty = QLabel("还没有识别到账号\n可以点右上角「添加账号」用官方 OAuth 登录或导入")
         self.lbl_empty.setObjectName("AcctEmpty")
         self.lbl_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_empty.setVisible(False)
@@ -989,6 +1054,8 @@ class AccountsPage(HeadedPage):
         self._rows = []
         # 一次读盘，逐行分发：旧实现每张卡各读一遍 478KB 快照
         self._credits = credits.read_credits()
+        # 凭据库同样只读一次：详情要显示「这条凭据是什么来路、会不会很快失效」
+        self._creds = self._read_creds()
         for info in self._infos:
             row = AccountRow()
             row.set_data(
@@ -1031,7 +1098,20 @@ class AccountsPage(HeadedPage):
             session_count=self._counts.get(current.uid) if current is not None else None,
             unscanned=current is not None and current.uid in self._unscanned,
             change=self._credit_changes.get(current.uid) if current is not None else None,
+            cred=self._creds.get(current.uid) if current is not None else None,
         )
+
+    def _read_creds(self) -> dict[str, vault.Credential]:
+        """只读一次凭据库：uid -> 凭据。
+
+        读不到（文件缺失 / 解析失败）就当没有凭据，详情不显示任何标注 ——
+        凭据状态是「解释性」信息，缺了不影响账号页的其它判断，绝不能因此
+        把整页渲染带崩。
+        """
+        try:
+            return dict(vault.Vault.load().entries)
+        except (OSError, ValueError):
+            return {}
 
     def _update_viewing(self) -> None:
         for row in self._rows:

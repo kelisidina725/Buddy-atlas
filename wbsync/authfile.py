@@ -15,29 +15,28 @@
 把另一份 `{account, auth}` 写进去，客户端下次启动就是那个账号 —— 切换不需要
 联网、不需要重新扫码。前提是**你事先存下了那个账号的这一对区块**（见 vault.py）。
 
-## 加密信封：只搬运，不解密
+## 加密信封：原样搬运；需要明文时由 atreast 解锁
 
 WorkBuddy 5.6 起，`nickname` / `phoneNumber` / `accessToken` / `refreshToken`
 被存成字段级信封：
 
     {"$wbEncrypted": 1, "envelope": "<base64(suite|keyId|nonce|tag|ciphertext)>"}
 
-**我们不解密**，原因有三：
+本模块写入时**原样搬运**：信封写回信封、明文写回明文。信封是本机同一把钥匙
+封的，客户端自己解得开；明文它也照收（字段解码器是
+`isEncryptedFieldWrapper(v) ? 解密 : 当作明文`，下次写回自己重新封装）。
+签到 / 刷新积分 / 刷新 Token 需要明文 Bearer 时，由 `atreast` 在本机调用
+客户端原生模块取密钥解锁（不联网），见 `atreast.py`。
 
-1. 没有依赖也能活。解密要 AES-256-GCM（本项目零第三方加密库），并且要先用
-   `ELECTRON_RUN_AS_NODE=1` 拉起客户端原生绑定取 `atRestSecretKey`；
-2. 没必要。信封是**本机同一把钥匙**封的，原样写回客户端自己解得开；
-3. 更安全。解密意味着凭据明文落盘，而原样搬运只是把客户端自己写的东西挪个位置。
-
-客户端的字段解码器是 `isEncryptedFieldWrapper(v) ? 解密 : 当作明文`，
-所以**明文也照收**（下次写回时它自己重新封装）。这让「从其它工具导入的账号」
-（往往只有明文 token）同样可用 —— 见 `vault.import_from_buddy_switch`。
+因此切换不再挑来源：客户端采集的信封、官方登录或外部导入的明文都可写回；
+只有缺少 token 或刷新已被服务端拒绝（`needs_relogin`）才会被切换层拦住。
 
 ## 写入的三道保险
 
 1. **写前备份**：整份文件复制到 `wbsync-backup/<stamp>-auth/`；
 2. **原子写**：临时文件 + `os.replace`，中途失败原文件不动；
-3. **写后按值校验**：重新解析，逐项比对 `account.uid` 与 `auth.accessToken`。
+3. **写后按值校验**：重新解析，逐项比对 `account.uid` 与 `auth.accessToken`，
+   并清掉客户端登出标记 `<文件名>.logged-out`。
 
    第 3 条特别强调**按值**：token 可能是字符串、也可能是信封对象。若用
    `str(v or "")` 取，两种形态都被折成 `""`，两侧都空 ⇒ 校验恒真 ⇒ 等于给
@@ -278,12 +277,20 @@ def current_record(
         # 信封态昵称读不出来是正常的（要解密），退回手机号/空串
         nickname = secret_text(account.get("phoneNumber"))
     domain = secret_text(auth.get("domain")) or secret_text(doc.get("domain"))
+
+    def _list_of_dicts(value: Any) -> list[dict]:
+        if not isinstance(value, list):
+            return []
+        return [dict(item) for item in value if isinstance(item, dict)]
+
     return {
         "uid": uid,
         "nickname": nickname,
         "domain": domain,
         "account": account,
         "auth": auth,
+        "accounts": _list_of_dicts(doc.get("accounts")),
+        "allAccounts": _list_of_dicts(doc.get("allAccounts")),
     }
 
 
@@ -327,60 +334,129 @@ class AuthWriteError(RuntimeError):
     """认证文件写入/校验失败。"""
 
 
+def _numeric(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return 0
+    try:
+        return int(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _secret_or_empty(value: Any) -> Any:
+    """token 字段：明文 / 信封原样保留，其余缺失值落空串（对齐参考实现）。"""
+    if isinstance(value, str):
+        return value
+    if is_envelope(value):
+        return dict(value)
+    return ""
+
+
+def build_account_obj(record: dict) -> dict:
+    """从凭据库记录构造官方 `account` 字段（对齐参考项目 build_account_obj）。
+
+    - 原样保留采集到的账号对象（profile_raw 里的企业 / 类型 / 区域等字段）；
+    - 补齐客户端 account-scoped 登录写出的默认字段；
+    - 目标账号 `lastLogin` 恒为 true：客户端按账号对象选登录身份，单账号快照
+      里它就是当前登录者。
+    """
+    account = record.get("account") if isinstance(record.get("account"), dict) else {}
+    out: dict = dict(account)
+    uid = str(record.get("uid") or out.get("uid") or out.get("id") or "").strip()
+    if uid:
+        out["uid"] = uid
+    nickname = out.get("nickname")
+    if not isinstance(nickname, (str, dict)) or (isinstance(nickname, str) and not nickname):
+        record_nick = record.get("nickname")
+        if isinstance(record_nick, str) and record_nick:
+            out["nickname"] = record_nick
+        elif "nickname" not in out:
+            out["nickname"] = ""
+    defaults: dict[str, Any] = {
+        "type": "personal",
+        "accountType": "",
+        "idp": "",
+        "oneidAccountId": "",
+        "areaInfoComplete": False,
+        "isCurrentOneIdEnterprise": False,
+        "isCurrentOneIdPersonal": False,
+        "isFirstLogin": False,
+        "isCreator": False,
+        "isAdmin": False,
+        "uin": "",
+        "phoneNumber": "",
+        "lastLogin": True,
+        "pluginEnabled": True,
+        "deployStatus": {"statusCode": 0, "statusMsg": "", "detailMsg": ""},
+        "sso": {"domain": "", "domainModifiedTimes": 0},
+    }
+    for key, value in defaults.items():
+        if key == "lastLogin":
+            out[key] = True
+        else:
+            out.setdefault(key, value)
+    return out
+
+
+def build_auth_obj(record: dict) -> dict:
+    """从凭据库记录构造官方 `auth` 字段（对齐参考项目 build_auth_obj）。
+
+    - 以采集到的 `auth` 为底，原样保留 `scope` / `sessionState` 等客户端字段；
+    - `accessToken` / `refreshToken` 明文或加密信封都**原样写回**（客户端自己解）；
+    - `lastRefreshTime` 写当前时刻，`expiresIn` / `refreshExpiresIn` 按绝对
+      过期时间重算；缺绝对时间时保留旧到期字段（不臆测）。
+    """
+    auth_in = record.get("auth") if isinstance(record.get("auth"), dict) else {}
+    out: dict = dict(auth_in)
+    out["accessToken"] = _secret_or_empty(auth_in.get("accessToken"))
+    out["refreshToken"] = _secret_or_empty(auth_in.get("refreshToken"))
+    token_type = auth_in.get("tokenType") or auth_in.get("token_type") or "Bearer"
+    out["tokenType"] = str(token_type)
+    domain = str(record.get("domain") or auth_in.get("domain") or "").strip()
+    out["domain"] = domain
+    now = int(time.time() * 1000)
+    out["lastRefreshTime"] = now
+    expires_at = _numeric(auth_in.get("expiresAt"))
+    if expires_at > 0:
+        out["expiresAt"] = expires_at
+        out["expiresIn"] = max(0, (expires_at - now) // 1000)
+        refresh_exp = _numeric(auth_in.get("refreshExpiresAt")) or expires_at
+        out["refreshExpiresAt"] = refresh_exp
+        out["refreshExpiresIn"] = max(0, (refresh_exp - now) // 1000)
+    else:
+        out.setdefault("expiresIn", 0)
+        out.setdefault("refreshExpiresIn", 0)
+    out.setdefault("notBeforePolicy", 0)
+    out.setdefault("sessionState", "")
+    out.setdefault("scope", "openid profile offline_access email")
+    return out
+
+
 def build_document(record: dict, existing: dict | None = None) -> dict:
     """组装要写入的认证文档。
 
-    `existing` 是当前磁盘上的文件：它的 `accounts` / `allAccounts` 会被保留，
-    再把目标账号按 uid 去重后并入 —— 客户端靠这两个数组渲染自己的账号列表，
-    整份覆盖会让用户的其它账号从列表里消失。
+    对齐参考实现 `write_account_to_auth_file` 的**单账号快照**口径：
 
-    ★ 目标账号置顶 + 唯一 lastLogin：A 验证（完全退出后重开）证明客户端启动
-    不认顶层 `account`，而是从 `accounts` 数组里选登录身份。实测它选了排在首位、
-    且 lastLogin=true 的旧账号。因此目标账号必须置顶，其余账号 lastLogin 收敛为
-    false —— 否则「改了顶层、客户端仍回原账号」（2026-12-15 三次切换均如此）。
+        {"account": target, "auth": target_auth,
+         "accounts": [target], "allAccounts": [target]}
+
+    官方认证文件是「当前账号的单账号快照」，不是本工具的账号库镜像。旧实现把
+    历史账号合并进 `accounts` / `allAccounts`，等于让客户端同时看到多个账号，
+    形成不必要的账号关联面；全部账号仍由本机凭据库保管，这里只把目标账号
+    交给客户端。`record` 自带的旧列表字段不再参与组装（`existing` 仅为兼容
+    调用签名保留）。
     """
     account = record.get("account")
     auth = record.get("auth")
     if not isinstance(account, dict) or not isinstance(auth, dict):
         raise AuthWriteError("账号记录缺少 account / auth 区块，无法写入")
-
-    merged: list[dict] = []
-    seen: set[str] = set()
-    if isinstance(existing, dict):
-        for key in ("allAccounts", "accounts"):
-            raw = existing.get(key)
-            if isinstance(raw, list):
-                for item in raw:
-                    if isinstance(item, dict):
-                        merged.append(item)
-                break  # 只取其中一个来源，避免两份内容重复叠加
-    target_uid = str(record.get("uid") or account.get("uid") or "")
-    # 复制出一份再改 lastLogin，避免就地改动 existing 里的账号对象（调用方还会复用）
-    out_list: list[dict] = []
-    for item in merged:
-        item_uid = item.get("uid") or item.get("id") or ""
-        if item_uid and item_uid == target_uid:
-            continue
-        if item_uid in seen:
-            continue
-        if item_uid:
-            seen.add(item_uid)
-        copied = dict(item)
-        if "lastLogin" in copied:
-            copied["lastLogin"] = False
-        out_list.append(copied)
-
-    # 目标账号插到首位，并确保它是唯一 lastLogin=true 的账号。
-    # 客户端按数组顺序 / lastLogin 选登录身份时，首位即本次切换目标。
-    target = dict(account)
-    target["lastLogin"] = True
-    out_list.insert(0, target)
-
+    account_obj = build_account_obj(record)
+    auth_obj = build_auth_obj(record)
     return {
-        "account": target,
-        "auth": auth,
-        "accounts": out_list,
-        "allAccounts": out_list,
+        "account": account_obj,
+        "auth": auth_obj,
+        "accounts": [dict(account_obj)],
+        "allAccounts": [dict(account_obj)],
     }
 
 
@@ -426,6 +502,16 @@ def write_document(
     got = written.get("auth", {}).get("accessToken") if isinstance(written.get("auth"), dict) else None
     if want != got:
         raise AuthWriteError("认证文件写后校验失败：accessToken 与待写值不一致")
+
+    # 客户端登出会在认证文件旁留 `<文件>.logged-out` 标记；目标账号写回后
+    # 该标记必须清掉，否则客户端仍按「已登出」启动（对齐参考实现）。
+    marker = Path(str(target) + ".logged-out")
+    try:
+        marker.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        pass  # 清理标记失败不阻塞切换（写入已校验通过）
 
 
 # ---------------------------------------------------------------- 自检
