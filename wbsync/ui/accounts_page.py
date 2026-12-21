@@ -504,6 +504,13 @@ class AccountDetail(QFrame):
         head.addLayout(points, 0)
         v.addLayout(head)
 
+        # 登录有效期常驻展示：数据来自本机凭据库的 expiresAt，不联网、不猜。
+        # 与下方「凭据状态标注」分工：这里报事实，那边只在有风险时讲原因与下一步。
+        self.validity = QLabel("")
+        self.validity.setObjectName("AcctLoginValidity")
+        self.validity.setWordWrap(True)
+        v.addWidget(self.validity)
+
         # 凭据状态标注：只在「这条凭据可能很快失效 / 已经不能直接用」时才出现。
         # 官方登录签发的那类凭据（明文 oauth）实测会在数十秒内被服务端吊销，
         # 用户却以为软件切换成功了 —— 不说清楚，他会反复切、反复失败。
@@ -688,6 +695,7 @@ class AccountDetail(QFrame):
         value = credit.value_text if credit else "—"
         self.total.setText(f"{value}{_delta_html(change, small=True)}")
         self._render_expiry(credit)
+        self._render_validity()
         self._render_cred_note(info.uid)
 
         # 设计稿：当前账号不占整行禁用大按钮，直接不显示（容器仍占住同样的高度，
@@ -698,6 +706,35 @@ class AccountDetail(QFrame):
         # 当前登录账号也可移出：回收站可逆、不删数据，移出后由详情兜底退到
         # 列表第一行，不会出现空白详情（见 _render_detail）
         self.btn_remove.setEnabled(True)
+
+    def _render_validity(self) -> None:
+        """登录有效期常驻行：只报凭据库里记着的事实，拿不到就明说未知。
+
+        与 `_render_cred_note` 分开：那行只在凭据失效 / 来源特殊时出现，
+        有效期是每次看账号都该有的基线信息，不能被风险提示的有无带着闪。
+        """
+        cred = getattr(self, "_cred", None)
+        if cred is None:
+            self.validity.setText("登录有效期未知")
+            self.validity.setToolTip("本机凭据库没有这个账号的凭据快照，无法判断有效期")
+            self.validity.setStyleSheet(f"color:{TEXT_TERTIARY};")
+            return
+        text = str(getattr(cred, "expiry_text", lambda: "有效期未知")())
+        if not text.startswith("登录"):
+            text = f"登录{text}"
+        at = int(getattr(cred, "expires_at", lambda: 0)())
+        captured = int(getattr(cred, "captured_at", 0) or 0)
+        tip = "\n".join(
+            b for b in (
+                f"凭据来源：{getattr(cred, 'source_text', '') or '未知'}",
+                f"到期时间：{credits.clock_text(at, absolute=True) if at else '未知'}",
+                f"采集时间：{credits.clock_text(captured, absolute=True) if captured else '未知'}",
+            ) if b
+        )
+        self.validity.setText(text)
+        self.validity.setToolTip(tip)
+        color = WARN if text.startswith("登录已过期") else TEXT_SECONDARY
+        self.validity.setStyleSheet(f"color:{color};")
 
     def _render_cred_note(self, uid: str) -> None:
         """凭据状态标注：只在「这条凭据有风险 / 已失效」时出现，正常不占版面。

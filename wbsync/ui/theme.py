@@ -1382,6 +1382,11 @@ QLabel#AcctDetailSub {{
     color: {TEXT_MUTED};
     background: transparent;
 }}
+QLabel#AcctLoginValidity {{
+    font-size: 12px;
+    color: {TEXT_SECONDARY};
+    background: transparent;
+}}
 QWidget#AcctPoints {{
     background: transparent;
     border: none;
