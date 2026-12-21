@@ -1,3 +1,4 @@
+d兄弟们，暂停维护了，官方登录改的太勤快了，跟不上了，大伙移去https://github.com/Ghost64847/WorkDaddy 这个项目吧
 下载地址：推荐 Gitee：https://gitee.com/kelisidina725/buddy-atlas/releases/latest；
 GitHub：https://github.com/kelisidina725/Buddy-atlas/releases/latest
 
